@@ -693,6 +693,9 @@ func TestGPUQ8MatMul(t *testing.T) {
 		{1, 256, 512},
 		{3, 64, 33},   // cols not a multiple of 4: guarded tail
 		{5, 33, 7},    // odd rows: interleave pad must not leak
+		{1, 33, 7},    // matvec over a partial last row quad
+		{1, 86, 40},   // partial quad, owned by a lane past the first stride
+		{40, 34, 64},  // integer path over a partial quad
 		{70, 130, 33}, // tiled path: row, K-slice, and col tails at once
 		{32, 64, 64},  // tiled path: exact tile boundaries
 	} {

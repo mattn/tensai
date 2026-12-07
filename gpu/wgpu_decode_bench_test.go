@@ -367,7 +367,14 @@ func TestGPUMatMulSplitK(t *testing.T) {
 	g := openTestGPU(t)
 	defer g.Close()
 	rng := rand.New(rand.NewPCG(66, 0))
-	const rows, cols = 4864, 896
+	// 4862 rows end the last chunk inside a row quad.
+	for _, rows := range []int{4864, 4862} {
+		testSplitK(t, g, rng, rows)
+	}
+}
+
+func testSplitK(t *testing.T, g *Device, rng *rand.Rand, rows int) {
+	const cols = 896
 	cq := quant.Quantize(tensai.RandomMatrix(rows, cols, rng))
 	if splitKChunks(&QMatrix{rows: rows, words: cols / 4}) < 2 {
 		t.Fatal("the down projection's shape no longer splits")
@@ -415,6 +422,6 @@ func TestGPUMatMulSplitK(t *testing.T) {
 		worst = max(worst, math.Abs(float64(got.Data[j])-w)/max(1, math.Abs(w)))
 	}
 	if worst > 1e-5 {
-		t.Errorf("worst relative error %g", worst)
+		t.Errorf("%d rows: worst relative error %g", rows, worst)
 	}
 }
