@@ -1176,15 +1176,15 @@ fn attn_causal(@builtin(workgroup_id) wid: vec3<u32>,
 // stays packed in Device memory, four weights per u32, dequantizing in
 // registers: the weight traffic — which dominates a decode matvec — is a
 // quarter of the f32 kernel's. A 256-lane workgroup covers 16 packed words
-// (64 output columns) of one activation row, with each word's rows split
-// 16 ways: lane (rsub, wsub) strides the rows by 16 reading 16 adjacent
-// words per step (coalesced, 64 bytes), and a shared-memory reduction
+// (64 output columns) of one activation row, with each word's row quads
+// split 16 ways: lane (rsub, wsub) strides the quads by 16, the sixteen
+// lanes of a step reading 256 contiguous bytes, and a shared-memory reduction
 // folds the row splits before the guarded store. The split keeps a decode
 // matvec — parallelism = output columns only — wide enough to fill the
 // device.
 struct QMParams { rows: u32, cols: u32, words: u32, m: u32, flags: u32, eps: f32, pad1: u32, pad2: u32 }
 @group(0) @binding(15) var<uniform> qp: QMParams;
-@group(0) @binding(16) var<storage, read> qwt: array<u32>;
+@group(0) @binding(16) var<storage, read> qwt: array<vec4<u32>>;
 @group(0) @binding(17) var<storage, read> qsc: array<f32>;
 @group(0) @binding(18) var<storage, read> qxv: array<f32>;
 @group(0) @binding(19) var<storage, read_write> qov: array<f32>;
@@ -1197,6 +1197,59 @@ const QSPLIT = 16u; // row splits sharing one word
 const QXS = 2048u;  // widest activation row the norm prologue stages
 var<workgroup> qred: array<vec4<f32>, 256>;
 var<workgroup> qxs: array<f32, QXS>;
+
+// The weights sit in row quads: element q*words + w holds packed word w
+// of rows 4q..4q+3, so a lane's step is one 16-byte load and sixteen
+// lanes read 256 contiguous bytes. Against one u32 per lane per step
+// this reaches the device's plain-sweep bandwidth: a narrow, tall
+// matrix (the down projection) streams 1.6x faster. Rows past the end
+// of a partial last quad are zero.
+fn qdeq(pw: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(i32(pw << 24u) >> 24u),
+        f32(i32(pw << 16u) >> 24u),
+        f32(i32(pw << 8u) >> 24u),
+        f32(i32(pw) >> 24u));
+}
+
+// qacc4 folds one row quad into acc row by row, in the one order every
+// matvec-shaped kernel shares so their outputs agree bit for bit.
+fn qacc4(acc: vec4<f32>, x: vec4<f32>, d0: vec4<f32>, d1: vec4<f32>, d2: vec4<f32>, d3: vec4<f32>) -> vec4<f32> {
+    var a = acc + x.x * d0;
+    a = a + x.y * d1;
+    a = a + x.z * d2;
+    return a + x.w * d3;
+}
+
+fn qmv4(acc: vec4<f32>, x: vec4<f32>, pw: vec4<u32>) -> vec4<f32> {
+    return qacc4(acc, x, qdeq(pw.x), qdeq(pw.y), qdeq(pw.z), qdeq(pw.w));
+}
+
+// Four activations from global memory, the guarded form for the
+// partial last quad.
+fn qx4(i: u32) -> vec4<f32> {
+    return vec4<f32>(qxv[i], qxv[i + 1u], qxv[i + 2u], qxv[i + 3u]);
+}
+
+fn qx4g(base: u32, i: u32, n: u32) -> vec4<f32> {
+    var v = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var l = 0u; l < 4u; l = l + 1u) {
+        if (i + l < n) { v[l] = qxv[base + i + l]; }
+    }
+    return v;
+}
+
+fn qs4(i: u32) -> vec4<f32> {
+    return vec4<f32>(qxs[i], qxs[i + 1u], qxs[i + 2u], qxs[i + 3u]);
+}
+
+fn qs4g(i: u32, n: u32) -> vec4<f32> {
+    var v = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var l = 0u; l < 4u; l = l + 1u) {
+        if (i + l < n) { v[l] = qxs[i + l]; }
+    }
+    return v;
+}
 
 @compute @workgroup_size(256, 1, 1)
 fn qmatmul(@builtin(workgroup_id) wid: vec3<u32>,
@@ -1268,26 +1321,24 @@ fn qmatmul(@builtin(workgroup_id) wid: vec3<u32>,
         workgroupBarrier();
     }
     var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    // Whole quads stream unguarded; a partial last quad, which falls to
+    // the lane whose stride would have reached it next, runs once after.
+    let nq = qp.rows / 4u;
+    let tail = nq * 4u < qp.rows && nq % QSPLIT == rsub;
     if (w < qp.words) {
         if ((qp.flags & 12u) != 0u) { // a prologue staged the row
-            for (var i = rsub; i < qp.rows; i = i + QSPLIT) {
-                let xv = qxs[i];
-                let pw = qwt[i * qp.words + w];
-                acc = acc + xv * vec4<f32>(
-                    f32(i32(pw << 24u) >> 24u),
-                    f32(i32(pw << 16u) >> 24u),
-                    f32(i32(pw << 8u) >> 24u),
-                    f32(i32(pw) >> 24u));
+            for (var i4 = rsub; i4 < nq; i4 = i4 + QSPLIT) {
+                acc = qmv4(acc, qs4(i4 * 4u), qwt[i4 * qp.words + w]);
+            }
+            if (tail) {
+                acc = qmv4(acc, qs4g(nq * 4u, qp.rows), qwt[nq * qp.words + w]);
             }
         } else {
-            for (var i = rsub; i < qp.rows; i = i + QSPLIT) {
-                let xv = qxv[xbase + i];
-                let pw = qwt[i * qp.words + w];
-                acc = acc + xv * vec4<f32>(
-                    f32(i32(pw << 24u) >> 24u),
-                    f32(i32(pw << 16u) >> 24u),
-                    f32(i32(pw << 8u) >> 24u),
-                    f32(i32(pw) >> 24u));
+            for (var i4 = rsub; i4 < nq; i4 = i4 + QSPLIT) {
+                acc = qmv4(acc, qx4(xbase + i4 * 4u), qwt[i4 * qp.words + w]);
+            }
+            if (tail) {
+                acc = qmv4(acc, qx4g(xbase, nq * 4u, qp.rows), qwt[nq * qp.words + w]);
             }
         }
     }
@@ -1328,18 +1379,19 @@ fn qmatmul_sk(@builtin(workgroup_id) wid: vec3<u32>,
               @builtin(local_invocation_id) lid: vec3<u32>) {
     let w = wid.x * QWG + lid.x % QWG;
     let rsub = lid.x / QWG;
+    // Chunks are a multiple of 16 rows long, so only the last can end
+    // inside a quad.
     let start = wid.y * qp.pad1;
     let end = min(qp.rows, start + qp.pad1);
+    let q0 = start / 4u;
+    let nq = end / 4u;
     var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (w < qp.words) {
-        for (var i = start + rsub; i < end; i = i + QSPLIT) {
-            let xv = qxv[i];
-            let pw = qwt[i * qp.words + w];
-            acc = acc + xv * vec4<f32>(
-                f32(i32(pw << 24u) >> 24u),
-                f32(i32(pw << 16u) >> 24u),
-                f32(i32(pw << 8u) >> 24u),
-                f32(i32(pw) >> 24u));
+        for (var i4 = q0 + rsub; i4 < nq; i4 = i4 + QSPLIT) {
+            acc = qmv4(acc, qx4(i4 * 4u), qwt[i4 * qp.words + w]);
+        }
+        if (nq * 4u < end && (nq - q0) % QSPLIT == rsub) {
+            acc = qmv4(acc, qx4g(0u, nq * 4u, end), qwt[nq * qp.words + w]);
         }
     }
     qred[lid.x] = acc;
@@ -1396,16 +1448,22 @@ fn qmatmul_b(@builtin(workgroup_id) wid: vec3<u32>,
     let r0 = wid.y * QROWS;
     let jm = min(QROWS, qp.m - r0);
     var acc: array<vec4<f32>, 8>;
+    let nq = qp.rows / 4u;
     if (w < qp.words) {
-        for (var i = rsub; i < qp.rows; i = i + QSPLIT) {
-            let pw = qwt[i * qp.words + w];
-            let wv = vec4<f32>(
-                f32(i32(pw << 24u) >> 24u),
-                f32(i32(pw << 16u) >> 24u),
-                f32(i32(pw << 8u) >> 24u),
-                f32(i32(pw) >> 24u));
+        for (var i4 = rsub; i4 < nq; i4 = i4 + QSPLIT) {
+            let pw = qwt[i4 * qp.words + w];
+            let d0 = qdeq(pw.x);
+            let d1 = qdeq(pw.y);
+            let d2 = qdeq(pw.z);
+            let d3 = qdeq(pw.w);
             for (var j = 0u; j < jm; j = j + 1u) {
-                acc[j] = acc[j] + qxv[(r0 + j) * qp.rows + i] * wv;
+                acc[j] = qacc4(acc[j], qx4((r0 + j) * qp.rows + i4 * 4u), d0, d1, d2, d3);
+            }
+        }
+        if (nq * 4u < qp.rows && nq % QSPLIT == rsub) {
+            let pw = qwt[nq * qp.words + w];
+            for (var j = 0u; j < jm; j = j + 1u) {
+                acc[j] = qmv4(acc[j], qx4g((r0 + j) * qp.rows, nq * 4u, qp.rows), pw);
             }
         }
     }
@@ -1481,12 +1539,8 @@ fn qmatmul_t(@builtin(workgroup_id) wid: vec3<u32>,
             let ww = wid.x * QWG + idx % QWG;
             var wv = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             if (kbase + kk < qp.rows && ww < qp.words) {
-                let pw = qwt[(kbase + kk) * qp.words + ww];
-                wv = vec4<f32>(
-                    f32(i32(pw << 24u) >> 24u),
-                    f32(i32(pw << 16u) >> 24u),
-                    f32(i32(pw << 8u) >> 24u),
-                    f32(i32(pw) >> 24u));
+                let k = kbase + kk;
+                wv = qdeq(qwt[(k >> 2u) * qp.words + ww][k & 3u]);
             }
             qtw[idx] = wv;
         }
@@ -2218,7 +2272,7 @@ struct QIParams { rows: u32, kw4: u32, cols: u32, words: u32, m: u32, flags: u32
 @group(0) @binding(1) var<storage, read> qix: array<f32>;
 @group(0) @binding(2) var<storage, read_write> qia: array<u32>;
 @group(0) @binding(3) var<storage, read_write> qis: array<f32>;
-@group(0) @binding(4) var<storage, read> qiw: array<u32>;
+@group(0) @binding(4) var<storage, read> qiw: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> qisc: array<f32>;
 @group(0) @binding(6) var<storage, read_write> qio: array<f32>;
 @group(0) @binding(7) var<storage, read> qibias: array<f32>;
@@ -2298,16 +2352,18 @@ fn qmatmul_i(@builtin(workgroup_id) wid: vec3<u32>,
             }
         }
         qita[stgKW * 16u + stgQ] = av;
-        // Weights: the four columns of one quad share a packed word, so
-        // four global loads (one per K row) transpose into four K-packed
-        // lanes at once.
+        // Weights: the four columns of one quad share a packed word, and
+        // the row-quad layout hands over the four K rows in one 16-byte
+        // load, which transposes into four K-packed lanes. Rows past the
+        // end of a partial quad are zero.
         var wv = vec4<u32>(0u, 0u, 0u, 0u);
         let wcol = (c0 + stgQ * 4u) / 4u;
         if (kwOK && wcol < qip.words) {
             let k = (kwb + stgKW) * 4u;
-            for (var b = 0u; b < 4u; b = b + 1u) {
-                if (k + b < qip.rows) {
-                    let wd = qiw[(k + b) * qip.words + wcol];
+            if (k < qip.rows) {
+                let wq = qiw[(k / 4u) * qip.words + wcol];
+                for (var b = 0u; b < 4u; b = b + 1u) {
+                    let wd = wq[b];
                     wv.x = wv.x | (((wd >> 0u) & 0xFFu) << (8u * b));
                     wv.y = wv.y | (((wd >> 8u) & 0xFFu) << (8u * b));
                     wv.z = wv.z | (((wd >> 16u) & 0xFFu) << (8u * b));
@@ -4854,14 +4910,14 @@ type QMatrix struct {
 }
 
 // UploadQ8 packs a quantized matrix into Device memory. The quant.QMatrix's
-// interleaved row-quad layout (an AVX2 artifact) flattens back to
-// row-major on the way in.
+// interleaved row-quad layout (an AVX2 artifact) flattens to row-major
+// and regroups into the kernels' own row quads (rowQuads) on the way in.
 func (g *Device) UploadQ8(q *quant.QMatrix) (*QMatrix, error) {
 	if q.Rows == 0 || q.Cols == 0 {
 		return nil, errors.New("tensai: cannot upload an empty matrix")
 	}
 	words := (q.Cols + 3) / 4
-	packed := q.PackRowMajor()
+	packed := rowQuads(q.PackRowMajor(), q.Rows, words)
 	scales := make([]float32, words*4)
 	for j, s := range q.Scale {
 		scales[j] = float32(s)
@@ -4894,6 +4950,31 @@ func (g *Device) UploadQ8(q *quant.QMatrix) (*QMatrix, error) {
 	runtime.KeepAlive(&scales)
 	return &QMatrix{g: g, buf: buf, scales: sbuf, rows: q.Rows, cols: q.Cols, words: words}, nil
 }
+
+// rowQuads regroups row-major packed words so element q*words + w (one
+// vec4<u32> in the kernels) holds word w of rows 4q..4q+3: a matvec lane
+// then streams 16 bytes per load instead of 4. A partial last quad is
+// padded with zero rows.
+func rowQuads(rm []uint32, rows, words int) []uint32 {
+	quads := (rows + 3) / 4
+	out := make([]uint32, quads*words*4)
+	workpool.Bulk(quads, 64, func(lo, hi int) {
+		for qd := lo; qd < hi; qd++ {
+			dst := out[qd*words*4 : (qd+1)*words*4]
+			for r := 0; r < 4 && qd*4+r < rows; r++ {
+				src := rm[(qd*4+r)*words : (qd*4+r+1)*words]
+				for w, v := range src {
+					dst[w*4+r] = v
+				}
+			}
+		}
+	})
+	return out
+}
+
+// weightBytes is the size of the packed weight buffer, the last row quad
+// padded out.
+func (q *QMatrix) weightBytes() uint64 { return uint64((q.rows+3)/4*q.words) * 16 }
 
 // Shape returns (rows, cols).
 func (q *QMatrix) Shape() (int, int) { return q.rows, q.cols }
@@ -5048,7 +5129,7 @@ func (q *QMatrix) matmulF32(x, bias, dst, norm *Tensor, eps float32, scr *Tensor
 
 	entries := [8]wgpuBindGroupEntry{
 		{binding: 15, buffer: bufParams, offset: offParams, size: 32},
-		{binding: 16, buffer: q.buf, size: uint64(q.rows*q.words) * 4},
+		{binding: 16, buffer: q.buf, size: q.weightBytes()},
 		{binding: 17, buffer: q.scales, size: uint64(q.words*4) * 4},
 		bind(18, x),
 		{binding: 19, buffer: bufOut, size: outBytes},
@@ -5142,7 +5223,7 @@ func (q *QMatrix) matmulSplitK(x, bias, dst *Tensor, chunks int, outShape []int)
 	defer release()
 	sk := [5]wgpuBindGroupEntry{
 		{binding: 15, buffer: bufParams, offset: offParams, size: 32},
-		{binding: 16, buffer: q.buf, size: uint64(q.rows*q.words) * 4},
+		{binding: 16, buffer: q.buf, size: q.weightBytes()},
 		bind(18, x),
 		{binding: 46, buffer: part, size: partBytes},
 	}
@@ -5233,7 +5314,7 @@ func (q *QMatrix) matmulIntDot(x, bias, dst *Tensor, m int, outShape []int) (*Te
 		{binding: 0, buffer: bufParams, size: 32},
 		{binding: 2, buffer: bufPA, size: paBytes},
 		{binding: 3, buffer: bufAS, size: uint64(m) * 4},
-		{binding: 4, buffer: q.buf, size: uint64(q.rows*q.words) * 4},
+		{binding: 4, buffer: q.buf, size: q.weightBytes()},
 		{binding: 5, buffer: q.scales, size: uint64(q.words*4) * 4},
 		{binding: 6, buffer: bufOut, size: outBytes},
 		{binding: 7, buffer: biasBuf, size: biasSize},
