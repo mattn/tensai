@@ -80,6 +80,17 @@ func TestQwen4DFlash2(t *testing.T) {
 		t.Errorf("the speculative decode diverges at token %d: %q", same, tok.Decode(spec[:same+1]))
 	}
 
+	// Code with an explanation, code alone, and Japanese with Ruby: the
+	// draft does best on the first.
+	for _, p := range []string{
+		"Write a Python function that checks whether a string is a palindrome, and explain how it works.",
+		"Write a Python script that reads a CSV file and prints the average of each numeric column. Only code, no explanation.",
+		"Rubyで、配列の中から重複している要素だけを取り出すメソッドを書いて、日本語で説明してください。",
+	} {
+		out, r := d.speculate(chat(p), 192)
+		t.Logf("%.24q: %d tokens, %d drafted rounds, %.1f tok/s", p, len(out), r, float64(len(out)-1)/d.decode.Seconds())
+	}
+
 	// Prose drafts worse; the decode falls back to plain steps when the
 	// rounds do not pay.
 	prose, rounds := d.speculate(chat("Explain how a bicycle stays upright while it is moving, in a few paragraphs."), 96)

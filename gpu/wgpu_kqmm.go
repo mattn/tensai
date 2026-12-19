@@ -159,6 +159,41 @@ fn g1(idx: u32) -> vec2<u32> {
     return vec2<u32>(spread4(v & 0xffu), spread4(v >> 8u));
 }
 
+// g1e is IQ1's grid as signed bytes, staged per workgroup by load1e;
+// g1g is entry idx of it.
+var<workgroup> g1e: array<vec2<u32>, 2048>;
+
+fn load1e(lid: u32) {
+    for (var i = lid; i < 2048u; i = i + 256u) {
+        g1e[i] = vec2<u32>(iqt[T1S + 2u * i], iqt[T1S + 2u * i + 1u]);
+    }
+    workgroupBarrier();
+}
+
+fn g1g(idx: u32) -> vec2<u32> {
+    return g1e[idx];
+}
+
+// g2t and g2s are IQ2_XXS's grid and sign table, staged per workgroup
+// by load2x; g2w is grid entry e signed by sign entry s.
+var<workgroup> g2t: array<u32, 512>;
+var<workgroup> g2s: array<u32, 128>;
+
+fn load2x(lid: u32) {
+    for (var i = lid; i < 512u; i = i + 256u) {
+        g2t[i] = iqt[T2XXS + i];
+    }
+    if (lid < 128u) {
+        g2s[lid] = iqt[TSIGNS + lid];
+    }
+    workgroupBarrier();
+}
+
+fn g2w(e: u32, s: u32) -> vec2<u32> {
+    let s8 = g2s[s];
+    return vec2<u32>(sneg(g2t[2u * e], s8 & 15u), sneg(g2t[2u * e + 1u], s8 >> 4u));
+}
+
 // isub decodes sub-block ib of the block at word bw.
 fn isub(bw: u32, ib: u32) -> ISub {
     var r: ISub;
@@ -167,14 +202,14 @@ fn isub(bw: u32, ib: u32) -> ISub {
             let qs = iqw[bw + ib];
             let qh = half(iqw[bw + 8u + ib / 2u], ib % 2u);
             let dl = f16lo(iqw[bw + 12u]) * f32(2u * ((qh >> 12u) & 7u) + 1u);
-            let a = g1(by(qs, 0u) | ((qh & 7u) << 8u));
-            let b = g1(by(qs, 1u) | (((qh >> 3u) & 7u) << 8u));
-            let c = g1(by(qs, 2u) | (((qh >> 6u) & 7u) << 8u));
-            let d = g1(by(qs, 3u) | (((qh >> 9u) & 7u) << 8u));
+            let a = g1g(by(qs, 0u) | ((qh & 7u) << 8u));
+            let b = g1g(by(qs, 1u) | (((qh >> 3u) & 7u) << 8u));
+            let c = g1g(by(qs, 2u) | (((qh >> 6u) & 7u) << 8u));
+            let d = g1g(by(qs, 3u) | (((qh >> 9u) & 7u) << 8u));
             r.w0 = vec4<u32>(a, b);
             r.w1 = vec4<u32>(c, d);
             r.sc = vec4<f32>(dl);
-            r.dl = vec4<f32>(dl * (dsign((qh & 0x8000u) != 0u) - 1.0));
+            r.dl = vec4<f32>(dl * dsign((qh & 0x8000u) != 0u));
         }
         case 29u: { // IQ1_M
             let w12 = iqw[bw + 12u];
@@ -200,8 +235,8 @@ fn isub(bw: u32, ib: u32) -> ISub {
             let qs = iqw[bw + 2u * ib];
             let aux = iqw[bw + 2u * ib + 1u];
             let db = f16lo(iqw[bw + 16u]) * (0.5 + f32(aux >> 28u)) * 0.25;
-            r.w0 = vec4<u32>(g2(T2XXS + 2u * by(qs, 0u), iqt[TSIGNS + (aux & 127u)]), g2(T2XXS + 2u * by(qs, 1u), iqt[TSIGNS + ((aux >> 7u) & 127u)]));
-            r.w1 = vec4<u32>(g2(T2XXS + 2u * by(qs, 2u), iqt[TSIGNS + ((aux >> 14u) & 127u)]), g2(T2XXS + 2u * by(qs, 3u), iqt[TSIGNS + ((aux >> 21u) & 127u)]));
+            r.w0 = vec4<u32>(g2w(by(qs, 0u), aux & 127u), g2w(by(qs, 1u), (aux >> 7u) & 127u));
+            r.w1 = vec4<u32>(g2w(by(qs, 2u), (aux >> 14u) & 127u), g2w(by(qs, 3u), (aux >> 21u) & 127u));
             r.sc = vec4<f32>(db);
             r.dl = vec4<f32>(0.0);
         }
@@ -350,7 +385,11 @@ func iqmmxMain(ko int) string {
 	p("    let s = lid.x %% S;")
 	p("    let j0 = wid.x * G * %du + lid.x / S;", ko)
 	p("    let pk = wid.y;")
-	p("    if (isIQ1()) {")
+	p("    if (IQTYPE == 16u) {")
+	p("        load2x(lid.x);")
+	p("    } else if (IQTYPE == 19u) {")
+	p("        load1e(lid.x);")
+	p("    } else if (isIQ1()) {")
 	p("        load1s(lid.x);")
 	p("    }")
 	p("    let rs = iqp.nb * iqp.bwords;")
@@ -429,8 +468,10 @@ var<workgroup> mmgC: u32;
 // picks grouped by expert: workgroup row g takes group g of the table in
 // binding 6 (moeIds) -- the group count first, then each group's expert,
 // its pick count and up to 16 picks -- and runs the expert over all its
-// picks' rows, mr at a time while as many remain and then one by one,
-// each sub-block decoded once for the rows of a step.
+// picks' rows, mr at a time while two or more remain (a short step's
+// spare rows repeat its last and are not stored) and then the last one
+// alone, each sub-block decoded once for the rows of a step: the decode,
+// not the reads, is what a pick costs.
 // Pick p reads activation row p / pad2 and writes output row p.
 func iqmmgMain(mr, ko int) string {
 	var b strings.Builder
@@ -444,7 +485,11 @@ func iqmmgMain(mr, ko int) string {
 	p("    if (g >= workgroupUniformLoad(&mmgN)) {")
 	p("        return;")
 	p("    }")
-	p("    if (isIQ1()) {")
+	p("    if (IQTYPE == 16u) {")
+	p("        load2x(lid.x);")
+	p("    } else if (IQTYPE == 19u) {")
+	p("        load1e(lid.x);")
+	p("    } else if (isIQ1()) {")
 	p("        load1s(lid.x);")
 	p("    }")
 	p("    let gb = 1u + g * 18u;")
@@ -465,7 +510,7 @@ func iqmmgMain(mr, ko int) string {
 	}
 	p("    var c0 = 0u;")
 	if mr > 1 {
-		mmgChunk(p, mr, ko, fmt.Sprintf("c0 + %du <= cnt", mr))
+		mmgChunk(p, mr, ko, "c0 + 1u < cnt")
 	}
 	mmgChunk(p, 1, ko, "c0 < cnt")
 	p("}")

@@ -240,31 +240,33 @@ fn delta_conv(@builtin(global_invocation_id) gid: vec3<u32>) {
         b5[r * cd + c] = x;
         b4[r * cd + c] = acc * sig(acc);
     }
-    win_shift(c, cd, wr, P.p4);
+    win_shift(c, cd, wr, P.p4, 0u, 0u);
 }
 
-// win_shift commits n of b5's rows to the window b3 of wr rows, cd wide.
-fn win_shift(c: u32, cd: u32, wr: u32, n: u32) {
+// win_shift commits n of b5's rows to the window b3 of wr rows, cd wide;
+// wo and io are where the window and the rows start.
+fn win_shift(c: u32, cd: u32, wr: u32, n: u32, wo: u32, io: u32) {
     if (n == 0u) {
         return;
     }
     for (var t = 0u; t < wr; t++) {
         let v = n + t;
         if (v < wr) {
-            b3[t * cd + c] = b3[v * cd + c];
+            b3[wo + t * cd + c] = b3[wo + v * cd + c];
         } else {
-            b3[t * cd + c] = b5[(v - wr) * cd + c];
+            b3[wo + t * cd + c] = b5[io + (v - wr) * cd + c];
         }
     }
 }
 
 // Commits p2 rows of a verified pass's conv inputs b5 to the window b3:
-// p0 channels, p1 taps.
+// p0 channels, p1 taps; layer gid.y of buffers holding several, the
+// windows p3 apart and the inputs p4.
 @compute @workgroup_size(256)
 fn delta_wcommit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = gid.x;
     if (c < P.p0) {
-        win_shift(c, P.p0, P.p1 - 1u, P.p2);
+        win_shift(c, P.p0, P.p1 - 1u, P.p2, gid.y * P.p3, gid.y * P.p4);
     }
 }
 
@@ -294,13 +296,18 @@ fn delta_head(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id
     }
     let keyDim = kd * kH;
     let base = hi * kd * vd + j;
+    // Layer wg.z of buffers holding several, p8..p11 apart (a commit
+    // runs every delta layer in one dispatch).
+    let ob1 = wg.z * P.p8;
+    let ob2 = wg.z * P.p9;
+    let ob3 = wg.z * P.p10;
     // The thread's 16 rows in four vectors, so they stay in registers.
-    let sb = base + r * 16u * vd;
+    let sb = wg.z * P.p11 + base + r * 16u * vd;
     var s0 = vec4<f32>(b4[sb], b4[sb + vd], b4[sb + 2u * vd], b4[sb + 3u * vd]);
     var s1 = vec4<f32>(b4[sb + 4u * vd], b4[sb + 5u * vd], b4[sb + 6u * vd], b4[sb + 7u * vd]);
     var s2 = vec4<f32>(b4[sb + 8u * vd], b4[sb + 9u * vd], b4[sb + 10u * vd], b4[sb + 11u * vd]);
     var s3 = vec4<f32>(b4[sb + 12u * vd], b4[sb + 13u * vd], b4[sb + 14u * vd], b4[sb + 15u * vd]);
-    let A = exp(b3[hi]);
+    let A = exp(b3[ob3 + hi]);
     let n = P.p5;
     // Eight tokens at a time: their q and k, normalized, up front (none
     // depends on the state), then the recurrence, two barriers a token.
@@ -313,7 +320,7 @@ fn delta_head(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id
             var sq = 0.0;
             var sk = 0.0;
             if (tt < cn) {
-                let xb = (c0 + tt) * P.p6;
+                let xb = ob1 + (c0 + tt) * P.p6;
                 for (var i = l; i < kd; i += 32u) {
                     let qv = b1[xb + kh * kd + i];
                     let kv = b1[xb + keyDim + kh * kd + i];
@@ -350,10 +357,10 @@ fn delta_head(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id
         // second.
         for (var tt = 0u; tt < cn; tt++) {
             let tk = c0 + tt;
-            let xb = tk * P.p6;
+            let xb = ob1 + tk * P.p6;
             let kb = tt * kd;
-            let beta = sig(b2[tk * 2u * H + H + hi]);
-            let x = b2[tk * 2u * H + hi] + b3[H + hi];
+            let beta = sig(b2[ob2 + tk * 2u * H + H + hi]);
+            let x = b2[ob2 + tk * 2u * H + hi] + b3[ob3 + H + hi];
             var sp = x;
             if (x <= 20.0) {
                 sp = log(1.0 + exp(x));
@@ -956,7 +963,18 @@ type x4GPULayer struct {
 // prompt goes through in runs of this many, each weight read once a run.
 const x4MaxRows = 16
 
+// x4DeltaPool holds every delta layer's state and pass rows in shared
+// buffers, a layer's views a stride apart, so that a commit runs all the
+// layers in one dispatch each instead of one a layer.
+type x4DeltaPool struct {
+	d                                   *deltaWeights // the first layer's shape, which all share
+	n                                   int
+	window, state, vin, vq, vab, consts *gpu.Tensor
+	winS, stS, inS, qS, abS, csS        int
+}
+
 type gpuX4 struct {
+	dpool  x4DeltaPool
 	m      *qwen
 	g      *gpu.Device
 	k      x4Kernels
@@ -1077,6 +1095,43 @@ func newGPUX4(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (gx *gpuX4
 		return mx
 	}
 
+	// The delta layers' buffers, pooled.
+	{
+		pool := &gx.dpool
+		var cs []float32
+		for i := range m.blocks {
+			d := m.blocks[i].delta
+			if d == nil {
+				continue
+			}
+			if pool.d == nil {
+				pool.d = d
+				pool.winS = ((d.convK-1)*d.convDim + 63) &^ 63
+				pool.stS = d.heads * d.kDim * d.vDim
+				pool.inS = x4MaxRows * d.convDim
+				pool.qS = pool.inS
+				pool.abS = (x4MaxRows*2*d.heads + 63) &^ 63
+				pool.csS = (2*d.heads + len(d.norm) + 63) &^ 63
+			} else if d.convDim != pool.d.convDim || d.convK != pool.d.convK || d.heads != pool.d.heads || d.kHeads != pool.d.kHeads || d.tiled != pool.d.tiled || len(d.norm) != len(pool.d.norm) {
+				panic("delta layers of different shapes")
+			}
+			row := make([]float32, pool.csS)
+			copy(row, d.aLog)
+			copy(row[d.heads:], d.dtBias)
+			copy(row[2*d.heads:], d.norm)
+			cs = append(cs, row...)
+			pool.n++
+		}
+		if pool.n > 0 {
+			pool.window = zeros(pool.n * pool.winS)
+			pool.state = zeros(pool.n * pool.stS)
+			pool.vin = zeros(pool.n * pool.inS)
+			pool.vq = zeros(pool.n * pool.qS)
+			pool.vab = zeros(pool.n * pool.abS)
+			pool.consts = vec(cs)
+		}
+	}
+	di := 0
 	for i := range m.blocks {
 		if i > 0 && i%8 == 0 {
 			fmt.Fprintf(vlog, "  uploaded %d/%d layers\n", i, len(m.blocks))
@@ -1093,11 +1148,16 @@ func newGPUX4(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (gx *gpuX4
 			l.qz = blocks(p + "attn_qkv_gate.weight")
 			l.ab = mat(d.wAB)
 			l.conv = vec(d.conv)
-			l.consts = vec(d.aLog, d.dtBias, d.norm)
 			l.out = blocks(p + "ssm_out.weight")
-			l.window = zeros((d.convK - 1) * d.convDim)
-			l.state = zeros(d.heads * d.kDim * d.vDim)
-			l.vin, l.vq, l.vab = zeros(x4MaxRows*d.convDim), zeros(x4MaxRows*d.convDim), zeros(x4MaxRows*2*d.heads)
+			pool := &gx.dpool
+			at := func(t *gpu.Tensor, stride, n int) *gpu.Tensor { return must(t.View(di*stride, 1, n)) }
+			l.consts = at(pool.consts, pool.csS, 2*d.heads+len(d.norm))
+			l.window = at(pool.window, pool.winS, (d.convK-1)*d.convDim)
+			l.state = at(pool.state, pool.stS, pool.stS)
+			l.vin = at(pool.vin, pool.inS, pool.inS)
+			l.vq = at(pool.vq, pool.qS, pool.qS)
+			l.vab = at(pool.vab, pool.abS, x4MaxRows*2*d.heads)
+			di++
 		} else {
 			if hd := m.headSize(b); hd != 256 {
 				panic(fmt.Sprintf("attention heads of %d, the kernel runs 256", hd))
@@ -1632,12 +1692,19 @@ func (gx *gpuX4) commit(n int) {
 		panic(err)
 	}
 	gx.lab("commit")
-	for li := range gx.layers {
-		l := &gx.layers[li]
-		if d := m.blocks[li].delta; d != nil {
-			gx.dispatch(gx.k.deltaWCommit, gpu.Params{uint32(d.convDim), uint32(d.convK), uint32(n)}, d.convDim, nil, nil, l.window, nil, l.vin)
-			gx.deltaHead(l, d, n, 2)
+	// Every delta layer at once: the window advances and the state replays
+	// the kept rows.
+	if pool := &gx.dpool; pool.n > 0 {
+		d := pool.d
+		must(0, gx.k.deltaWCommit.Dispatch(gpu.Params{uint32(d.convDim), uint32(d.convK), uint32(n), uint32(pool.winS), uint32(pool.inS)},
+			(d.convDim+255)/256, pool.n, 1, nil, nil, pool.window, nil, pool.vin))
+		tiled := uint32(0)
+		if d.tiled {
+			tiled = 1
 		}
+		must(0, gx.k.deltaHead.Dispatch(gpu.Params{uint32(d.kDim), uint32(d.vDim), uint32(d.kHeads), uint32(d.heads), tiled, uint32(n), uint32(d.convDim), 2,
+			uint32(pool.qS), uint32(pool.abS), uint32(pool.csS), uint32(pool.stS)},
+			d.heads, d.vDim/32, pool.n, pool.vq, pool.vab, pool.consts, pool.state, gx.dOut))
 	}
 	if gx.pleHist != nil {
 		W := m.cfg.HiddenSize * m.x4.hc

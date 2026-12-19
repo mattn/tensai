@@ -574,6 +574,7 @@ func (d *dflash2) speculate(prompt []int, n int) ([]int, int) {
 	}
 	gx.reset()
 	d.reset()
+	d.width.reset()
 	var last []float32
 	for off := 0; off < len(prompt); off += x4MaxRows {
 		chunk := prompt[off:min(off+x4MaxRows, len(prompt))]
@@ -591,7 +592,6 @@ func (d *dflash2) speculate(prompt []int, n int) ([]int, int) {
 	start := time.Now()
 	defer func() { d.decode = time.Since(start) }()
 	for len(out) < n && pos+d.block <= gx.nCtx {
-		t0 := time.Now()
 		if d.width.plainFor > 0 {
 			// Drafting has been losing to plain steps: take one, its
 			// features injected so that the draft keeps up.
@@ -600,7 +600,7 @@ func (d *dflash2) speculate(prompt []int, n int) ([]int, int) {
 			anchor = int(am[0])
 			out = append(out, anchor)
 			pos++
-			d.width.observePlain(time.Since(t0).Seconds())
+			d.width.plainFor--
 			continue
 		}
 		props := d.propose(anchor, pos)
@@ -613,8 +613,8 @@ func (d *dflash2) speculate(prompt []int, n int) ([]int, int) {
 		}
 		gx.commit(1 + good)
 		d.inject(pos, 1+good)
-		d.width.observe(good, time.Since(t0).Seconds())
-		d.width.observeRound(1+good, time.Since(t0).Seconds())
+		d.width.observe(good)
+		d.width.observeRound(1 + good)
 		out = append(out, props[:good]...)
 		anchor = int(am[good])
 		out = append(out, anchor)
@@ -625,38 +625,52 @@ func (d *dflash2) speculate(prompt []int, n int) ([]int, int) {
 }
 
 // adaptiveWidth picks how many of a block's proposals to verify: it
-// learns how often a proposal of a given confidence is accepted and what
-// a round of each width costs, and takes the width that makes the most
-// tokens a second. Until it has seen a few rounds it verifies them all.
+// learns how often a proposal of a given confidence is accepted and takes
+// the width that makes the most tokens for a round's modeled cost. The
+// costs are a fixed model rather than timings, so that a decode does not
+// change with the machine's load: the width decides how the verify pass
+// batches its rows, and with it the summing order and near ties.
 type adaptiveWidth struct {
 	hits, seen [8]float64
-	cost       [dfMaxBlock]float64
-	unit       float64
 	rounds     int
 	sel        []float64
-	// Tokens a second, drafting and stepping plainly, and how many plain
+	// Tokens a modeled millisecond while drafting, and how many plain
 	// steps to take before drafting again.
-	draftRate, plainRate float64
-	plainFor, backoff    int
+	draftRate         float64
+	plainFor, backoff int
 }
 
+// dfMaxBlock bounds the proposals a round verifies.
+const dfMaxBlock = x4MaxRows
+
+// dfVerifyMs is a target pass's cost by its rows (index rows-1) and
+// dfDraftMs a round's drafting, its commit and injection, in milliseconds
+// as measured on a Radeon 680M with Qwen4-35B-A3B UD-IQ1_S. The kernels
+// step at five rows, where the dense matmuls take eight rows a workgroup.
+var dfVerifyMs = [x4MaxRows]float64{62, 66, 74, 76, 93, 97, 102, 107, 114, 121, 127, 134, 140, 147, 153, 160}
+
+const dfDraftMs = 22.0
+
+// roundMs is a drafted round's modeled cost when it verifies n proposals.
+func roundMs(n int) float64 { return dfDraftMs + dfVerifyMs[n] }
+
+// reset forgets the pace of the last decode; what it learned of the
+// proposals' acceptance stays.
+func (w *adaptiveWidth) reset() { w.draftRate, w.plainFor, w.backoff = 0, 0, 0 }
+
 // observeRound learns a drafted round's rate, and backs off to plain
-// steps while they are faster.
-func (w *adaptiveWidth) observeRound(tokens int, seconds float64) {
-	r := float64(tokens) / seconds
+// steps while they would be faster.
+func (w *adaptiveWidth) observeRound(tokens int) {
+	r := float64(tokens) / roundMs(len(w.sel))
 	if w.draftRate == 0 {
 		w.draftRate = r
 	} else {
 		w.draftRate = 0.8*w.draftRate + 0.2*r
 	}
-	if w.rounds < 8 || w.plainRate == 0 {
-		// Learn what a plain step costs once early on.
-		if w.rounds == 4 {
-			w.plainFor = 2
-		}
+	if w.rounds < 8 {
 		return
 	}
-	if w.draftRate < 0.95*w.plainRate {
+	if w.draftRate < 0.95/dfVerifyMs[0] {
 		w.backoff = min(max(2*w.backoff, 4), 64)
 		w.plainFor = w.backoff
 	} else {
@@ -664,45 +678,19 @@ func (w *adaptiveWidth) observeRound(tokens int, seconds float64) {
 	}
 }
 
-// observePlain learns a plain step's rate.
-func (w *adaptiveWidth) observePlain(seconds float64) {
-	r := 1 / seconds
-	if w.plainRate == 0 {
-		w.plainRate = r
-	} else {
-		w.plainRate = 0.8*w.plainRate + 0.2*r
-	}
-	w.plainFor--
-}
-
-// dfMaxBlock bounds the proposals a round verifies.
-const dfMaxBlock = x4MaxRows
-
-// widthCost is a round's cost by the proposals it verifies, relative to
-// none: the draft plus a pass of that many rows and one more, as the
-// device measures them.
-var widthCost = [dfMaxBlock]float64{1.0, 1.19, 1.31, 1.42, 1.52, 1.62, 1.73, 1.83, 1.93, 2.03, 2.13, 2.23, 2.33, 2.43, 2.53, 2.63}
-
 func (w *adaptiveWidth) bucket(p float64) int { return min(int(p*8), 7) }
-
-func (w *adaptiveWidth) costOf(n int) float64 {
-	if w.cost[n] > 0 {
-		return w.cost[n]
-	}
-	return w.unit * widthCost[n]
-}
 
 func (w *adaptiveWidth) choose(conf []float64) int {
 	count := len(conf)
 	if w.rounds >= 12 {
 		survival, expected := 1.0, 1.0
-		best := 1 / w.costOf(0)
+		best := 1 / roundMs(0)
 		count = 0
 		for i, p := range conf {
 			b := w.bucket(p)
 			survival *= (w.hits[b] + 6*p) / (w.seen[b] + 6)
 			expected += survival
-			if r := expected / w.costOf(i+1); r > best {
+			if r := expected / roundMs(i+1); r > best {
 				best, count = r, i+1
 			}
 		}
@@ -712,16 +700,9 @@ func (w *adaptiveWidth) choose(conf []float64) int {
 }
 
 // observe learns from a round that accepted accepted of the proposals
-// choose let through, in seconds.
-func (w *adaptiveWidth) observe(accepted int, seconds float64) {
+// choose let through.
+func (w *adaptiveWidth) observe(accepted int) {
 	n := len(w.sel)
-	unit := seconds / widthCost[n]
-	if w.unit == 0 {
-		w.unit = unit
-	} else {
-		w.unit = 0.9*w.unit + 0.1*unit
-	}
-	w.cost[n] = 0.8*w.costOf(n) + 0.2*seconds
 	w.rounds++
 	for i := range w.hits {
 		w.hits[i] *= 0.97
