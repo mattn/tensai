@@ -60,6 +60,8 @@ type Device struct {
 	name       string
 	maxStorage uint64 // usable bytes per storage buffer, 0 = unknown
 	closed     bool
+	prof       *gpuProf // GPU timestamps per dispatch, see Profile
+	canProf    bool     // the device took timestamp queries inside passes
 }
 
 // Power tells Open which adapter to prefer on machines with more than
@@ -435,6 +437,17 @@ func loadWGPU() error {
 			purego.RegisterLibFunc(f.ptr, lib, f.name)
 		}
 		registerCallInfoFns(lib)
+		for _, f := range []struct {
+			ptr  any
+			name string
+		}{
+			{&fnDeviceCreateQuerySet, "wgpuDeviceCreateQuerySet"},
+			{&fnQuerySetRelease, "wgpuQuerySetRelease"},
+			{&fnEncoderResolveQuerySet, "wgpuCommandEncoderResolveQuerySet"},
+			{&fnQueueGetTimestampPeriod, "wgpuQueueGetTimestampPeriod"},
+		} {
+			purego.RegisterLibFunc(f.ptr, lib, f.name)
+		}
 
 		// New-API callbacks receive WGPUStringView messages by value; on
 		// SysV/AAPCS a 16-byte aggregate arrives as two register words, so
@@ -551,9 +564,27 @@ func Open(power ...Power) (*Device, error) {
 		dDesc.requiredFeatures = uintptr(unsafe.Pointer(&feats[0]))
 		g.hasF16 = true
 	}
+	// Timestamps between dispatches (Profile) are a native feature asked
+	// for only when TENSAI_GPU_PROFILE says profiling is wanted.
+	const featTimestamp, featTimestampInEncoders = 0x09, 0x00030024
+	if g.hasF16 && os.Getenv("TENSAI_GPU_PROFILE") != "" &&
+		fnAdapterHasFeature(g.adapter, featTimestampInEncoders) == 1 {
+		feats = append(feats, featTimestamp, featTimestampInEncoders)
+		dDesc.requiredFeatureCount = uintptr(len(feats))
+		dDesc.requiredFeatures = uintptr(unsafe.Pointer(&feats[0]))
+		g.canProf = true
+	}
 	requestDevice(g.adapter, &dDesc, wgpuCallbackInfo{
 		mode: wgpuCallbackModeAllowSpontaneous, callback: deviceCB,
 	})
+	if cbDevice == 0 && g.canProf {
+		g.canProf = false
+		feats = feats[:1]
+		dDesc.requiredFeatureCount = 1
+		requestDevice(g.adapter, &dDesc, wgpuCallbackInfo{
+			mode: wgpuCallbackModeAllowSpontaneous, callback: deviceCB,
+		})
+	}
 	if cbDevice == 0 && g.hasF16 {
 		g.hasF16 = false
 		dDesc.requiredFeatureCount = 0

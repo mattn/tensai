@@ -25,7 +25,7 @@ w, err := f.Tensor("model.layers.0.attention.wq.weight") // *tensai.Tensor
 
 ## GGUF
 
-`encoding/gguf` reads llama.cpp's container the same lazy way: `Open` parses the typed metadata (`String`/`Int`/`Float`/`KV`) and the tensor directory, and each `Tensor` call reads and dequantizes just that tensor. Supported types: F32/F16/BF16 plus the block-quantized Q8_0, Q4_0/Q4_1, Q5_0/Q5_1, the K-quants Q2_K through Q6_K, the nonlinear IQ4_NL, and gpt-oss's MXFP4 — so the whole ladder of checkpoints usually published for llama.cpp opens directly, verified block-exact against real llama.cpp conversions.
+`encoding/gguf` reads llama.cpp's container the same lazy way: `Open` parses the typed metadata (`String`/`Int`/`Float`/`KV`) and the tensor directory, and each `Tensor` call reads and dequantizes just that tensor. Supported types: F32/F16/BF16 plus the block-quantized Q8_0, Q4_0/Q4_1, Q5_0/Q5_1, the K-quants Q2_K through Q6_K, the codebook i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS (the blocks Unsloth's UD-IQ dynamic mixes are made of), and gpt-oss's MXFP4 — so the whole ladder of checkpoints usually published for llama.cpp opens directly, verified block-exact against real llama.cpp conversions.
 
 `Names`, `Info`, and `Metadata` inspect a checkpoint without loading it. Dimensions come back row-major like every other reader here.
 

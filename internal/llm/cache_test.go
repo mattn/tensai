@@ -1,6 +1,8 @@
 package llm
 
 import (
+	"bufio"
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -210,6 +212,79 @@ func TestWeightCacheDeltaTernary(t *testing.T) {
 	for i, v := range d.dtBias {
 		if gd.dtBias[i] != v {
 			t.Fatalf("dtBias[%d] = %v, want %v", i, gd.dtBias[i], v)
+		}
+	}
+}
+
+// An i-quant weight caches as a reference into the gguf for the parts the
+// loader left in place and as bytes for the ones it reordered, and both
+// come back as the same matrix.
+func TestWeightCacheIQ(t *testing.T) {
+	const rows = 256
+	bb := quant.IQBlockBytes(quant.IQ4XS)
+	gguf := make([]byte, 64+3*bb) // a stand-in tensor, the part 64 bytes in
+	for i := range gguf {
+		gguf[i] = byte(i * 7)
+	}
+	owned := make([]byte, 2*bb)
+	for i := range owned {
+		owned[i] = byte(i * 13)
+	}
+	// Each block's f16 scale reads 2^-7, not whatever the filler made it.
+	for k := 0; k < 3; k++ {
+		gguf[64+k*bb], gguf[64+k*bb+1] = 0, 0x20
+	}
+	for k := 0; k < 2; k++ {
+		owned[k*bb], owned[k*bb+1] = 0, 0x20
+	}
+	q, err := quant.NewIQMatrix(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Append(quant.IQ4XS, 3, gguf[64:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Append(quant.IQ4XS, 2, owned); err != nil {
+		t.Fatal(err)
+	}
+	in := qmatIQ(q, []iqRef{{name: "blk.0.attn_q.weight", off: 64}, {}})
+
+	var buf bytes.Buffer
+	w := &cacheWriter{w: bufio.NewWriter(&buf)}
+	w.qmat(&in)
+	if w.err != nil || w.w.Flush() != nil {
+		t.Fatal(w.err)
+	}
+	r := &cacheReader{b: buf.Bytes(), raw: func(name string) (string, []byte, error) {
+		if name != "blk.0.attn_q.weight" {
+			t.Fatalf("cache asked for %q", name)
+		}
+		return "IQ4_XS", gguf, nil
+	}}
+	var out *qmat
+	r.qmat(&out)
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if out.iq == nil || out.iq.Rows != rows || out.iq.Cols != 5 || len(out.iq.Parts) != 2 {
+		t.Fatalf("read back %+v", out.iq)
+	}
+	if &out.iq.Parts[0].Data[0] != &gguf[64] {
+		t.Error("the referenced part was copied instead of aliasing the gguf")
+	}
+	if !bytes.Equal(out.iq.Parts[1].Data, owned) || out.iqSrc[1].name != "" {
+		t.Error("the stored part did not come back as written")
+	}
+	x := make([]float32, rows)
+	for i := range x {
+		x[i] = float32(i%17) - 8
+	}
+	a, b := make([]float32, 5), make([]float32, 5)
+	in.f(x, a)
+	out.f(x, b)
+	for i := range a {
+		if a[i] != b[i] {
+			t.Fatalf("output %d: %v before the cache, %v after", i, a[i], b[i])
 		}
 	}
 }

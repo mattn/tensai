@@ -100,6 +100,9 @@ func (m *qwen) reset() {
 		// nothing to truncate: a fresh context starts from a zeroed one.
 		m.blocks[i].dstate = nil
 	}
+	if m.x4 != nil {
+		m.x4.reset()
+	}
 }
 
 // toolPreamble is the block the ChatML families were trained to read:

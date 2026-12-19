@@ -33,8 +33,9 @@ const cacheMagic = "TSAICCH\x00"
 // 4: a delta layer's weights follow its block's, a ternary matrix is a
 // record, and a quantized weight records the rotation its input takes.
 // 5: the embedding table is left in the gguf and read a row at a time,
-// so it is no longer in the cache.
-const cacheFormat = 5
+// so it is no longer in the cache. 6: i-quant weights stay as the gguf
+// stores them, and the cache records where rather than a copy.
+const cacheFormat = 6
 
 // Record kinds, one per weight representation the model can hold.
 const (
@@ -47,6 +48,7 @@ const (
 	kindQ8G
 	kindMX
 	kindT
+	kindIQ
 )
 
 var errCacheCorrupt = errors.New("repack cache is truncated or corrupt")
@@ -295,6 +297,24 @@ func (w *cacheWriter) qmat(p **qmat) {
 		w.blob(bytesOf(q.mx.Q))
 		w.blob(bytesOf(q.mx.Scale))
 		w.blob(bytesOf(q.mx.ColSum64))
+	case q.iq != nil:
+		w.u64(kindIQ)
+		w.u64(uint64(q.iq.Rows))
+		w.u64(uint64(len(q.iq.Parts)))
+		for i, p := range q.iq.Parts {
+			w.u64(uint64(p.Type))
+			w.u64(uint64(p.Cols))
+			// A part read straight from the gguf is recorded by where
+			// it lives; one the loader reordered is stored outright.
+			if ref := q.iqSrc[i]; ref.name != "" {
+				w.u64(1)
+				w.blob([]byte(ref.name))
+				w.u64(uint64(ref.off))
+			} else {
+				w.u64(0)
+				w.blob(p.Data)
+			}
+		}
 	default:
 		w.err = errors.New("qmat carries no backing matrix to cache")
 	}
@@ -307,6 +327,9 @@ type cacheReader struct {
 	// rotate rebuilds a quantized weight's input transform from the
 	// kind the writer recorded; nil when the source declares none.
 	rotate func(q *qmat, rot int)
+	// raw reads a tensor's bytes from the source gguf, for the i-quant
+	// parts the cache records by reference.
+	raw func(name string) (string, []byte, error)
 }
 
 func (r *cacheReader) take(n int) []byte {
@@ -431,6 +454,42 @@ func (r *cacheReader) qmat(p **qmat) {
 		q.Scale = sliceOf[float32](r.blob())
 		q.ColSum64 = sliceOf[int32](r.blob())
 		*p = qmatMX(q)
+	case kindIQ:
+		rows, n := r.num(), r.num()
+		q, err := quant.NewIQMatrix(rows)
+		if err != nil || r.err != nil {
+			r.err = errCacheCorrupt
+			return
+		}
+		src := make([]iqRef, n)
+		for i := 0; i < n && r.err == nil; i++ {
+			t, cols := uint32(r.u64()), r.num()
+			size := cols * rows / 256 * quant.IQBlockBytes(t)
+			var data []byte
+			if r.u64() == 1 {
+				name := string(r.blob())
+				off := r.u64()
+				if r.raw == nil {
+					r.err = errors.New("repack cache refers to gguf tensors but no gguf is open")
+					return
+				}
+				_, raw, err := r.raw(name)
+				if err != nil || off > uint64(len(raw)) || uint64(len(raw))-off < uint64(size) {
+					r.err = errCacheCorrupt
+					return
+				}
+				data = raw[off : off+uint64(size)]
+				src[i] = iqRef{name: name, off: int(off)}
+			} else {
+				data = r.blob()
+			}
+			if r.err == nil {
+				if err := q.Append(t, cols, data); err != nil {
+					r.err = errCacheCorrupt
+				}
+			}
+		}
+		*p = qmatIQ(q, src)
 	default:
 		r.err = errCacheCorrupt
 	}
@@ -504,6 +563,9 @@ func loadWeightCache(cpath, src string, g *gguf.File, bits int, direct bool, cfg
 		}
 	}
 	r := &cacheReader{b: data, off: 64}
+	if g != nil {
+		r.raw = g.RawTensor
+	}
 	if hspec != nil {
 		r.rotate = func(q *qmat, rot int) {
 			h, err := hspec.forWidth(q.rows())

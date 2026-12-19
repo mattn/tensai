@@ -403,6 +403,31 @@ func TestQuantize4TiledMatchesColumns(t *testing.T) {
 
 // BenchmarkQuantize4 sizes the nibble quantize-at-load pass against the
 // column-at-a-time body it replaced.
+// The asymmetric (Q4_K) form streams the same nibbles as the symmetric
+// one and should run at the same bandwidth; it once ran at a tenth of it
+// on a legacy SSE reload inside the AVX loop.
+func BenchmarkMatVecQ4MinForm(b *testing.B) {
+	rng := rand.New(rand.NewPCG(33, 0))
+	q := NewQ4Matrix(4096, 16384, 32, true)
+	for i := range q.Q {
+		q.Q[i] = uint8(rng.IntN(256))
+	}
+	for i := range q.ScaleMin {
+		q.ScaleMin[i] = PackScaleMin(0.01, 0.02)
+	}
+	x := make([]tensai.Float, 4096)
+	for i := range x {
+		x[i] = tensai.Float(rng.NormFloat64())
+	}
+	out := make([]tensai.Float, 16384)
+	b.SetBytes(4096 * 16384 / 2)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := q.MatVec(x, out); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 func BenchmarkQuantize4(b *testing.B) {
 	const rows, cols = 4096, 4096
 	m := tensai.NewMatrix(rows, cols)

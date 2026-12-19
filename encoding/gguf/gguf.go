@@ -6,11 +6,12 @@
 // Reading is lazy: Open parses only the header, and each Tensor call reads
 // just that tensor's bytes. F32 comes back as-is; F16 and BF16 convert to
 // float32; the block-quantized types Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 and the
-// K-quants Q2_K through Q6_K plus IQ4_NL, MXFP4 and PrismML's ternary
-// PTQ1_0 and PQ2_0 dequantize to float32 on the way
-// out, which covers the encodings llama.cpp's published checkpoints
-// usually ship (the Q2_K..Q5_K_M mixes, their Q6_K tensors, and the
-// IQ4_NL blocks imatrix mixes lean on). Dimensions arrive in tensai's row-major order (GGUF stores
+// K-quants Q2_K through Q6_K plus the i-quants (IQ1_S, IQ1_M, IQ2_XXS,
+// IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS), MXFP4 and PrismML's
+// ternary PTQ1_0 and PQ2_0 dequantize to float32 on the way out, which
+// covers the encodings llama.cpp's published checkpoints usually ship
+// (the Q2_K..Q5_K_M mixes, their Q6_K tensors, and the i-quant blocks
+// imatrix and Unsloth dynamic mixes lean on). Dimensions arrive in tensai's row-major order (GGUF stores
 // them fastest-varying first; this package reverses them), so a
 // token-embedding tensor reads as [vocab, hidden] just like the
 // safetensors reader would produce.
@@ -31,10 +32,12 @@ import (
 	"io"
 	"math"
 	"os"
+	"regexp"
 	"sort"
 	"sync/atomic"
 
 	tensai "github.com/mattn/tensai"
+	"github.com/mattn/tensai/internal/iqtab"
 	"github.com/mattn/tensai/internal/mmapfile"
 	"github.com/mattn/tensai/internal/workpool"
 )
@@ -42,21 +45,29 @@ import (
 // Tensor encodings from the GGML type enum; only the ones this package
 // decodes are named.
 const (
-	typeF32   = 0
-	typeF16   = 1
-	typeQ4_0  = 2
-	typeQ4_1  = 3
-	typeQ5_0  = 6
-	typeQ5_1  = 7
-	typeQ8_0  = 8
-	typeQ2_K  = 10
-	typeQ3_K  = 11
-	typeQ4_K  = 12
-	typeQ5_K  = 13
-	typeQ6_K  = 14
-	typeIQ4NL = 20
-	typeBF16  = 30
-	typeMXFP4 = 39
+	typeF32     = 0
+	typeF16     = 1
+	typeQ4_0    = 2
+	typeQ4_1    = 3
+	typeQ5_0    = 6
+	typeQ5_1    = 7
+	typeQ8_0    = 8
+	typeQ2_K    = 10
+	typeQ3_K    = 11
+	typeQ4_K    = 12
+	typeQ5_K    = 13
+	typeQ6_K    = 14
+	typeIQ2_XXS = 16
+	typeIQ2_XS  = 17
+	typeIQ3_XXS = 18
+	typeIQ1_S   = 19
+	typeIQ4NL   = 20
+	typeIQ3_S   = 21
+	typeIQ2_S   = 22
+	typeIQ4_XS  = 23
+	typeIQ1_M   = 29
+	typeBF16    = 30
+	typeMXFP4   = 39
 	// PrismML's ternary encodings, private to its llama.cpp fork: a
 	// group of 128 weights in {-1, 0, +1} under one f16 scale, the
 	// trits packed five to a byte (PTQ1_0) or one to a two-bit slot
@@ -71,6 +82,9 @@ var typeNames = map[uint32]string{
 	typeQ4_K: "Q4_K", typeQ5_K: "Q5_K", typeQ6_K: "Q6_K",
 	typeQ5_0: "Q5_0", typeQ5_1: "Q5_1",
 	typeQ2_K: "Q2_K", typeQ3_K: "Q3_K", typeIQ4NL: "IQ4_NL",
+	typeIQ1_S: "IQ1_S", typeIQ1_M: "IQ1_M",
+	typeIQ2_XXS: "IQ2_XXS", typeIQ2_XS: "IQ2_XS", typeIQ2_S: "IQ2_S",
+	typeIQ3_XXS: "IQ3_XXS", typeIQ3_S: "IQ3_S", typeIQ4_XS: "IQ4_XS",
 	typeMXFP4: "MXFP4",
 	typePQ2_0: "PQ2_0", typePTQ1_0: "PTQ1_0",
 }
@@ -94,6 +108,16 @@ var blockSpec = map[uint32]struct{ values, bytes int64 }{
 	typeQ4_K: {256, 2 + 2 + 12 + 128},      // d, dmin, packed scales, nibbles
 	typeQ5_K: {256, 2 + 2 + 12 + 32 + 128}, // + high bits
 	typeQ6_K: {256, 128 + 64 + 16 + 2},     // ql, qh, int8 scales, d
+	// IQ1: eight-weight groups picked from a 2048-entry ternary codebook.
+	typeIQ1_S: {256, 2 + 32 + 16}, // d, low index bytes, per-32 high bits + scale + delta sign
+	typeIQ1_M: {256, 32 + 16 + 8}, // low index bytes, high bits + delta signs, 3-bit scales carrying d
+	// IQ2/IQ3: codebook magnitudes with explicit sign bits.
+	typeIQ2_XXS: {256, 2 + 64},              // d, per 32: four indices + four 7-bit signs + 4-bit scale
+	typeIQ2_XS:  {256, 2 + 64 + 8},          // d, 9-bit indices with 7-bit signs, 4-bit scale pairs
+	typeIQ2_S:   {256, 2 + 64 + 8 + 8},      // d, low indices + sign bytes, high bits, scales
+	typeIQ3_XXS: {256, 2 + 96},              // d, 8-bit indices, signs + 4-bit scales
+	typeIQ3_S:   {256, 2 + 64 + 8 + 32 + 4}, // d, low indices, high bits, signs, scales
+	typeIQ4_XS:  {256, 2 + 2 + 4 + 128},     // d, 6-bit scales split high/low, nibbles via IQ4_NL table
 	// Ternary: PTQ1_0 packs 120 trits five to a byte and the last 8
 	// four to a byte, then the f16 scale; PQ2_0 keeps a trit per
 	// two-bit slot behind its scale.
@@ -106,6 +130,7 @@ type tensorInfo struct {
 	shape  []int // row-major (reversed from the file's order)
 	typ    uint32
 	offset int64 // relative to the data section
+	in     *File // the shard holding the bytes; nil for the file itself
 }
 
 // File is an open GGUF checkpoint. It keeps the underlying reader open and
@@ -119,13 +144,78 @@ type File struct {
 	tensors  map[string]tensorInfo
 	names    []string
 	dataBase int64
+	shards   []*File // the other files of a split checkpoint
+}
+
+// of returns the file whose data section holds t.
+func (f *File) of(t tensorInfo) *File {
+	if t.in != nil {
+		return t.in
+	}
+	return f
 }
 
 // Open opens a GGUF file and parses its metadata and tensor directory.
 // The file is memory-mapped where the platform allows, so tensor blocks
 // dequantize straight out of the page cache; otherwise reads go through
-// ReadAt.
+// ReadAt. A split checkpoint (prefix-00001-of-00002.gguf) opens from its
+// first shard and reads as one file.
 func Open(path string) (*File, error) {
+	g, err := openOne(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := g.openSplit(path); err != nil {
+		g.Close()
+		return nil, err
+	}
+	return g, nil
+}
+
+// splitName matches llama.cpp's shard naming, prefix-00001-of-00003.gguf.
+var splitName = regexp.MustCompile(`-(\d{5})-of-(\d{5})\.gguf$`)
+
+// openSplit opens the other shards of a split checkpoint and folds their
+// tensors into f's directory: the metadata lives in the first shard, the
+// tensors are spread across all of them, and each keeps its own mapping.
+func (f *File) openSplit(path string) error {
+	count, _ := f.Int("split.count")
+	if count <= 1 {
+		return nil
+	}
+	m := splitName.FindStringSubmatchIndex(path)
+	if m == nil {
+		return fmt.Errorf("gguf: %s is one of %d shards but not named prefix-%%05d-of-%%05d.gguf", path, count)
+	}
+	if no, _ := f.Int("split.no"); no != 0 {
+		return fmt.Errorf("gguf: %s is shard %d of %d; open the first", path, no+1, count)
+	}
+	prefix := path[:m[0]]
+	for i := 1; i < int(count); i++ {
+		name := fmt.Sprintf("%s-%05d-of-%05d.gguf", prefix, i+1, count)
+		s, err := openOne(name)
+		if err != nil {
+			return fmt.Errorf("gguf: shard %d of %d: %w", i+1, count, err)
+		}
+		f.shards = append(f.shards, s)
+		if no, _ := s.Int("split.no"); no != int64(i) {
+			return fmt.Errorf("gguf: %s says it is shard %d, not %d", name, no+1, i+1)
+		}
+		for _, n := range s.names {
+			if _, dup := f.tensors[n]; dup {
+				return fmt.Errorf("gguf: tensor %q appears in more than one shard", n)
+			}
+			t := s.tensors[n]
+			t.in = s
+			f.tensors[n] = t
+			f.names = append(f.names, n)
+		}
+	}
+	sort.Strings(f.names)
+	return nil
+}
+
+func openOne(path string) (*File, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -222,6 +312,12 @@ func NewFile(r io.ReaderAt) (*File, error) {
 // by Open.
 func (f *File) Close() error {
 	var err error
+	for _, s := range f.shards {
+		if serr := s.Close(); err == nil {
+			err = serr
+		}
+	}
+	f.shards = nil
 	if f.unmap != nil {
 		err = f.unmap()
 		f.unmap = nil
@@ -241,7 +337,11 @@ func (f *File) Close() error {
 // memory during a large load. Harmless otherwise.
 func (f *File) Release(name string) {
 	t, ok := f.tensors[name]
-	if !ok || f.data == nil {
+	if !ok {
+		return
+	}
+	s := f.of(t)
+	if s.data == nil {
 		return
 	}
 	spec, ok := blockSpec[t.typ]
@@ -253,11 +353,11 @@ func (f *File) Release(name string) {
 		n *= int64(d)
 	}
 	nbytes := n / spec.values * spec.bytes
-	lo := f.dataBase + t.offset
-	if lo < 0 || lo+nbytes > int64(len(f.data)) {
+	lo := s.dataBase + t.offset
+	if lo < 0 || lo+nbytes > int64(len(s.data)) {
 		return
 	}
-	mmapfile.Release(f.data[lo : lo+nbytes])
+	mmapfile.Release(s.data[lo : lo+nbytes])
 }
 
 // Names returns the tensor names in sorted order.
@@ -429,6 +529,38 @@ func dequantBlocks(typ uint32, name string, dst []float32, raw []byte, n int64) 
 	case typeQ6_K:
 		for b := int64(0); b < n/256; b++ {
 			dequantQ6K(raw[b*210:b*210+210], dst[b*256:b*256+256])
+		}
+	case typeIQ1_S:
+		for b := int64(0); b < n/256; b++ {
+			dequantIQ1S(raw[b*50:b*50+50], dst[b*256:b*256+256])
+		}
+	case typeIQ1_M:
+		for b := int64(0); b < n/256; b++ {
+			dequantIQ1M(raw[b*56:b*56+56], dst[b*256:b*256+256])
+		}
+	case typeIQ2_XXS:
+		for b := int64(0); b < n/256; b++ {
+			dequantIQ2XXS(raw[b*66:b*66+66], dst[b*256:b*256+256])
+		}
+	case typeIQ2_XS:
+		for b := int64(0); b < n/256; b++ {
+			dequantIQ2XS(raw[b*74:b*74+74], dst[b*256:b*256+256])
+		}
+	case typeIQ2_S:
+		for b := int64(0); b < n/256; b++ {
+			dequantIQ2S(raw[b*82:b*82+82], dst[b*256:b*256+256])
+		}
+	case typeIQ3_XXS:
+		for b := int64(0); b < n/256; b++ {
+			dequantIQ3XXS(raw[b*98:b*98+98], dst[b*256:b*256+256])
+		}
+	case typeIQ3_S:
+		for b := int64(0); b < n/256; b++ {
+			dequantIQ3S(raw[b*110:b*110+110], dst[b*256:b*256+256])
+		}
+	case typeIQ4_XS:
+		for b := int64(0); b < n/256; b++ {
+			dequantIQ4XS(raw[b*136:b*136+136], dst[b*256:b*256+256])
 		}
 	case typePTQ1_0:
 		var w [128]int8
@@ -604,15 +736,16 @@ func (f *File) RawTensor(name string) (string, []byte, error) {
 	}
 	nbytes := n / spec.values * spec.bytes
 	typ := typeNames[t.typ]
-	if f.data != nil {
-		lo := f.dataBase + t.offset
-		if lo < 0 || lo+nbytes > int64(len(f.data)) {
+	s := f.of(t)
+	if s.data != nil {
+		lo := s.dataBase + t.offset
+		if lo < 0 || lo+nbytes > int64(len(s.data)) {
 			return "", nil, fmt.Errorf("gguf: tensor %q extends past the file", name)
 		}
-		return typ, f.data[lo : lo+nbytes], nil
+		return typ, s.data[lo : lo+nbytes], nil
 	}
 	raw := make([]byte, nbytes)
-	if _, err := f.r.ReadAt(raw, f.dataBase+t.offset); err != nil {
+	if _, err := s.r.ReadAt(raw, s.dataBase+t.offset); err != nil {
 		return "", nil, fmt.Errorf("gguf: tensor %q: %w", name, err)
 	}
 	return typ, raw, nil
@@ -673,15 +806,15 @@ func (f *File) TensorRows(name string, from, to int) (*tensai.Tensor, error) {
 	var raw []byte
 	nbytes := n / spec.values * spec.bytes
 	skip := rowLen * int64(from) / spec.values * spec.bytes
-	if f.data != nil {
-		lo := f.dataBase + t.offset + skip
-		if lo < 0 || lo+nbytes > int64(len(f.data)) {
+	if s := f.of(t); s.data != nil {
+		lo := s.dataBase + t.offset + skip
+		if lo < 0 || lo+nbytes > int64(len(s.data)) {
 			return nil, fmt.Errorf("gguf: tensor %q extends past the file", name)
 		}
-		raw = f.data[lo : lo+nbytes]
+		raw = s.data[lo : lo+nbytes]
 	} else {
 		raw = make([]byte, nbytes)
-		if _, err := f.r.ReadAt(raw, f.dataBase+t.offset+skip); err != nil {
+		if _, err := s.r.ReadAt(raw, s.dataBase+t.offset+skip); err != nil {
 			return nil, fmt.Errorf("gguf: tensor %q: %w", name, err)
 		}
 	}
@@ -858,6 +991,183 @@ func dequantQ5K(blk []byte, dst []float32) {
 		is += 2
 		u1 <<= 2
 		u2 <<= 2
+	}
+}
+
+// iq1Delta is the offset IQ1_S and IQ1_M add to every codebook value
+// before scaling; a sign bit per group picks +delta or -delta.
+const iq1Delta = 0.125
+
+// iq1Group writes the eight weights of codebook entry idx, each shifted
+// by delta and scaled by dl.
+func iq1Group(dst []float32, idx uint16, dl, delta float32) {
+	g := iqtab.IQ1SGrid[idx]
+	for j := 0; j < 8; j++ {
+		dst[j] = dl * (float32(int8(g>>(8*j))) + delta)
+	}
+}
+
+// dequantIQ1S expands one 50-byte IQ1_S super-block: an f16 scale, 32
+// low index bytes, and per 32 weights a uint16 holding four 3-bit index
+// highs, a 3-bit odd sub-scale and the delta's sign.
+func dequantIQ1S(blk []byte, dst []float32) {
+	d := f16to32(binary.LittleEndian.Uint16(blk))
+	qs := blk[2:34]
+	for ib := 0; ib < 8; ib++ {
+		qh := binary.LittleEndian.Uint16(blk[34+2*ib:])
+		dl := d * float32(2*(qh>>12&7)+1)
+		delta := float32(iq1Delta)
+		if qh&0x8000 != 0 {
+			delta = -iq1Delta
+		}
+		for l := 0; l < 4; l++ {
+			idx := uint16(qs[4*ib+l]) | (qh>>(3*l)&7)<<8
+			iq1Group(dst[32*ib+8*l:], idx, dl, delta)
+		}
+	}
+}
+
+// dequantIQ1M expands one 56-byte IQ1_M super-block: 32 low index bytes,
+// 16 bytes each holding two 3-bit index highs and two delta signs, and
+// four uint16 scale words whose 3-bit fields scale each 16 weights and
+// whose top nibbles assemble the f16 super-scale.
+func dequantIQ1M(blk []byte, dst []float32) {
+	qs := blk[:32]
+	qh := blk[32:48]
+	var sc [4]uint16
+	for i := range sc {
+		sc[i] = binary.LittleEndian.Uint16(blk[48+2*i:])
+	}
+	d := f16to32(sc[0]>>12 | sc[1]>>8&0x00f0 | sc[2]>>4&0x0f00 | sc[3]&0xf000)
+	sign := func(b byte) float32 {
+		if b != 0 {
+			return -iq1Delta
+		}
+		return iq1Delta
+	}
+	for ib := 0; ib < 8; ib++ {
+		s := sc[ib/2] >> (6 * (ib % 2))
+		dl1 := d * float32(2*(s&7)+1)
+		dl2 := d * float32(2*(s>>3&7)+1)
+		h0, h1 := uint16(qh[2*ib]), uint16(qh[2*ib+1])
+		q := qs[4*ib:]
+		out := dst[32*ib:]
+		iq1Group(out[0:], uint16(q[0])|h0<<8&0x700, dl1, sign(byte(h0&0x08)))
+		iq1Group(out[8:], uint16(q[1])|h0<<4&0x700, dl1, sign(byte(h0&0x80)))
+		iq1Group(out[16:], uint16(q[2])|h1<<8&0x700, dl2, sign(byte(h1&0x08)))
+		iq1Group(out[24:], uint16(q[3])|h1<<4&0x700, dl2, sign(byte(h1&0x80)))
+	}
+}
+
+// iqSigned writes len(dst) codebook magnitudes (the low bytes of g,
+// first byte first) times dl, negating weight j when bit j of signs is
+// set.
+func iqSigned(dst []float32, g uint64, signs uint8, dl float32) {
+	for j := range dst {
+		v := dl * float32(uint8(g>>(8*j)))
+		if signs>>j&1 != 0 {
+			v = -v
+		}
+		dst[j] = v
+	}
+}
+
+// dequantIQ2XXS expands one 66-byte IQ2_XXS super-block: an f16 scale,
+// then per 32 weights four 8-bit codebook indices and a word holding four
+// 7-bit sign sets and a 4-bit scale.
+func dequantIQ2XXS(blk []byte, dst []float32) {
+	d := f16to32(binary.LittleEndian.Uint16(blk))
+	for ib := 0; ib < 8; ib++ {
+		q := blk[2+8*ib:]
+		aux := binary.LittleEndian.Uint32(q[4:])
+		db := d * (0.5 + float32(aux>>28)) * 0.25
+		for l := 0; l < 4; l++ {
+			iqSigned(dst[32*ib+8*l:32*ib+8*l+8], iqtab.IQ2XXSGrid[q[l]], iqtab.KSignsIQ2XS[aux>>(7*l)&127], db)
+		}
+	}
+}
+
+// dequantIQ2XS expands one 74-byte IQ2_XS super-block: an f16 scale,
+// 32 uint16s each a 9-bit index under a 7-bit sign set, and a 4-bit
+// scale per 16 weights.
+func dequantIQ2XS(blk []byte, dst []float32) {
+	d := f16to32(binary.LittleEndian.Uint16(blk))
+	for ib := 0; ib < 8; ib++ {
+		sc := blk[66+ib]
+		db := [2]float32{d * (0.5 + float32(sc&0xf)) * 0.25, d * (0.5 + float32(sc>>4)) * 0.25}
+		for l := 0; l < 4; l++ {
+			q := binary.LittleEndian.Uint16(blk[2+2*(4*ib+l):])
+			iqSigned(dst[32*ib+8*l:32*ib+8*l+8], iqtab.IQ2XSGrid[q&511], iqtab.KSignsIQ2XS[q>>9], db[l/2])
+		}
+	}
+}
+
+// dequantIQ2S expands one 82-byte IQ2_S super-block: an f16 scale, 32
+// low index bytes, 32 sign bytes, the indices' 2-bit highs, and a 4-bit
+// scale per 16 weights.
+func dequantIQ2S(blk []byte, dst []float32) {
+	d := f16to32(binary.LittleEndian.Uint16(blk))
+	for ib := 0; ib < 8; ib++ {
+		sc := blk[74+ib]
+		db := [2]float32{d * (0.5 + float32(sc&0xf)) * 0.25, d * (0.5 + float32(sc>>4)) * 0.25}
+		qh := uint16(blk[66+ib])
+		for l := 0; l < 4; l++ {
+			idx := uint16(blk[2+4*ib+l]) | qh<<(8-2*l)&0x300
+			iqSigned(dst[32*ib+8*l:32*ib+8*l+8], iqtab.IQ2SGrid[idx], blk[34+4*ib+l], db[l/2])
+		}
+	}
+}
+
+// dequantIQ3XXS expands one 98-byte IQ3_XXS super-block: an f16 scale,
+// 64 index bytes each naming four magnitudes, and per 32 weights a word
+// of four 7-bit sign sets and a 4-bit scale.
+func dequantIQ3XXS(blk []byte, dst []float32) {
+	d := f16to32(binary.LittleEndian.Uint16(blk))
+	for ib := 0; ib < 8; ib++ {
+		q := blk[2+8*ib:]
+		aux := binary.LittleEndian.Uint32(blk[66+4*ib:])
+		db := d * (0.5 + float32(aux>>28)) * 0.5
+		for l := 0; l < 4; l++ {
+			g := uint64(iqtab.IQ3XXSGrid[q[2*l]]) | uint64(iqtab.IQ3XXSGrid[q[2*l+1]])<<32
+			iqSigned(dst[32*ib+8*l:32*ib+8*l+8], g, iqtab.KSignsIQ2XS[aux>>(7*l)&127], db)
+		}
+	}
+}
+
+// dequantIQ3S expands one 110-byte IQ3_S super-block: an f16 scale, 64
+// low index bytes, their high bits, 32 sign bytes, and a 4-bit odd scale
+// per 32 weights.
+func dequantIQ3S(blk []byte, dst []float32) {
+	d := f16to32(binary.LittleEndian.Uint16(blk))
+	for ib := 0; ib < 8; ib++ {
+		sc := blk[106+ib/2] >> (4 * (ib % 2)) & 0xf
+		db := d * float32(1+2*sc)
+		qs := blk[2+8*ib:]
+		qh := uint16(blk[66+ib])
+		for l := 0; l < 4; l++ {
+			i1 := uint16(qs[2*l]) | qh<<(8-2*l)&256
+			i2 := uint16(qs[2*l+1]) | qh<<(7-2*l)&256
+			g := uint64(iqtab.IQ3SGrid[i1]) | uint64(iqtab.IQ3SGrid[i2])<<32
+			iqSigned(dst[32*ib+8*l:32*ib+8*l+8], g, blk[74+4*ib+l], db)
+		}
+	}
+}
+
+// dequantIQ4XS expands one 136-byte IQ4_XS super-block: an f16 scale,
+// 6-bit scales per 32 weights split into a high-bits word and low
+// nibbles, and IQ4_NL codes.
+func dequantIQ4XS(blk []byte, dst []float32) {
+	d := f16to32(binary.LittleEndian.Uint16(blk))
+	sh := binary.LittleEndian.Uint16(blk[2:])
+	for ib := 0; ib < 8; ib++ {
+		ls := int(blk[4+ib/2]>>(4*(ib%2))&0xf) | int(sh>>(2*ib)&3)<<4
+		dl := d * float32(ls-32)
+		qs := blk[8+16*ib:]
+		out := dst[32*ib:]
+		for j := 0; j < 16; j++ {
+			out[j] = dl * iq4nl[qs[j]&0xf]
+			out[j+16] = dl * iq4nl[qs[j]>>4]
+		}
 	}
 }
 

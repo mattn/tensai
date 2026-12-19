@@ -57,6 +57,17 @@ type Tokenizer struct {
 	plamoCost   []int64
 	plamoSpaces int
 	plamoRepeat int
+	// ignoreMerges takes a pre-token whole when the vocabulary has it,
+	// before any merge is tried (HF's BPE ignore_merges, Qwen4).
+	ignoreMerges bool
+}
+
+// SetIgnoreMerges makes a pre-token that is itself a vocabulary entry
+// encode as that entry, whatever the merges would have made of it, as a
+// BPE model with ignore_merges does.
+func (t *Tokenizer) SetIgnoreMerges(on bool) {
+	t.ignoreMerges = on
+	clear(t.cache)
 }
 
 // splitConfig selects between the two pre-tokenization scanners.
@@ -543,6 +554,13 @@ func (t *Tokenizer) DecodeNext(prev, id int) string {
 func (t *Tokenizer) bpe(word string) []int {
 	if ids, ok := t.cache[word]; ok {
 		return ids
+	}
+	if t.ignoreMerges {
+		if id, ok := t.vocab[word]; ok {
+			ids := []int{id}
+			t.cache[word] = ids
+			return ids
+		}
 	}
 	parts := t.bpeParts(word)
 	ids := make([]int, 0, len(parts))

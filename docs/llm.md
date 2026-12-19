@@ -74,6 +74,11 @@ The first `.gguf` load also writes the repacked weights to a cache file next to 
 
 On a 15GB machine the ladder looks like: a 0.5B at ~40 tok/s with `-q8`, a 1.5B Q4_K_M at ~25 tok/s with `-q4` (tiled integer kernels, native Windows), and Qwen2.5-**7B**-Instruct — 15GB of BF16 shards, int4-quantized on the fly during a two-minute load into ~6GB resident — answering correctly at 3.5 tok/s.
 
+### i-quant weights
+
+llama.cpp's i-quants — IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS, the blocks imatrix mixes and Unsloth's dynamic `UD-IQ*` files are made of — are not widened at all: the decode kernels multiply the blocks straight out of the memory-mapped file, 32 weights at a time decoded to int8 against 8-bit activations (one scale per 256), so a 1.56-bit weight stays 1.56 bits in memory. Each projection keeps its own type, which a dynamic mix needs: it stores q, k and v at different widths. The width only governs the file's other tensors, and an i-quant file picks int4 for them unless told otherwise; the repack cache records where the blocks sit in the `.gguf` instead of copying them. On a 0.6B UD-IQ1_S that is 313MB resident against 675MB when widened to int8.
+
+The price is speed: an i-quant weight costs more arithmetic to decode than an int4 one, so on the CPU these kernels are compute-bound where int4 is bandwidth-bound, and a model that fits at int4 decodes faster there (about 20 tok/s against 49 at int8 for that 0.6B). They are for the model that would not fit otherwise. `-requant` widens the blocks through float32 the old way. With `-gpu`, Qwen4's hyper-connection models run whole on the device, the i-quant experts decoded there by their own kernels; other models are still widened for the GPU.
 ### Ternary weights
 
 PrismML's Bonsai checkpoints (`Ternary-Bonsai-2-27B`, a Qwen3.8-27B) keep

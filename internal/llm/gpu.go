@@ -11,6 +11,7 @@ package llm
 // up once before decoding.
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -159,12 +160,46 @@ func must[T any](v T, err error) T {
 	return v
 }
 
+// errNoGPUWidth turns a model away from the GPU when one of its weights
+// is in a form the device has no kernel for; decode then stays on the
+// CPU.
+var errNoGPUWidth = errors.New("gpu decode has no kernel for this model's weight format")
+
+// gpuWidth reports whether a weight is in a width the GPU uploads.
+func gpuWidth(q *qmat) bool { return q.q8 != nil || q.q4 != nil || q.iq != nil }
+
+// sliceIQ takes a column range out of an i-quant matrix without copying:
+// each output's blocks are contiguous, so a range of outputs is a range
+// of every part it touches.
+func sliceIQ(q *quant.IQMatrix, lo, hi int) *quant.IQMatrix {
+	out := &quant.IQMatrix{Rows: q.Rows}
+	rb := q.Rows / 256
+	base := 0
+	for _, p := range q.Parts {
+		a, z := max(lo, base), min(hi, base+p.Cols)
+		if a < z {
+			bb := quant.IQBlockBytes(p.Type) * rb
+			if err := out.Append(p.Type, z-a, p.Data[(a-base)*bb:(z-base)*bb]); err != nil {
+				panic(err)
+			}
+		}
+		base += p.Cols
+	}
+	return out
+}
+
 // tryUp uploads a whole quantized weight, reporting the error instead of
 // panicking: the lm_head is the one weight big enough to be turned away by
 // a device's storage limit, and that has to stay recoverable.
 func tryUp(g *gpu.Device, q *qmat) (gpuMat, error) {
-	if q.q8 != nil {
+	if !gpuWidth(q) {
+		return nil, errNoGPUWidth
+	}
+	switch {
+	case q.q8 != nil:
 		return g.UploadQ8(q.q8)
+	case q.iq != nil:
+		return g.UploadIQ(q.iq)
 	}
 	return g.UploadQ4(q.q4)
 }
@@ -174,12 +209,20 @@ func tryUp(g *gpu.Device, q *qmat) (gpuMat, error) {
 // 150K vocabulary is a few MB past dozen's 128MiB, and one buffer too
 // many used to send the entire projection back to the CPU every token.
 func upLm(g *gpu.Device, q *qmat) ([]gpuMat, []int, error) {
+	if !gpuWidth(q) {
+		return nil, nil, errNoGPUWidth
+	}
 	var rows, cols int
 	var colBytes uint64
-	if q.q8 != nil {
+	switch {
+	case q.q8 != nil:
 		rows, cols = q.q8.Rows, q.q8.Cols
 		colBytes = uint64(4 * ((rows + 3) / 4)) // one uploaded column, as UploadQ8 lays it out
-	} else {
+	case q.iq != nil:
+		rows, cols = q.iq.Rows, q.iq.Cols
+		colBytes = uint64((q.iq.Bytes() + cols - 1) / cols)
+		colBytes += colBytes / 16 // blocks pad to whole words
+	default:
 		rows, cols = q.q4.Rows, q.q4.Cols
 		colBytes = uint64(2 * ((rows + 3) / 4))
 	}
@@ -203,6 +246,8 @@ func upLm(g *gpu.Device, q *qmat) ([]gpuMat, []int, error) {
 			part, err = tryUp(g, q)
 		case q.q8 != nil:
 			part, err = g.UploadQ8(sliceQ(q.q8, lo, hi))
+		case q.iq != nil:
+			part, err = g.UploadIQ(sliceIQ(q.iq, lo, hi))
 		default:
 			part, err = g.UploadQ4(sliceQ4(q.q4, lo, hi))
 		}
@@ -242,21 +287,24 @@ func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwe
 	// upSlice uploads a column range of a fused weight in whichever width
 	// it was quantized to; up uploads a whole one.
 	upSlice := func(q *qmat, lo, hi int) gpuMat {
-		if q.q8 != nil {
+		switch {
+		case q.q8 != nil:
 			return must(g.UploadQ8(sliceQ(q.q8, lo, hi)))
+		case q.iq != nil:
+			return must(g.UploadIQ(sliceIQ(q.iq, lo, hi)))
 		}
 		return must(g.UploadQ4(sliceQ4(q.q4, lo, hi)))
 	}
-	up := func(q *qmat) gpuMat {
-		if q.q8 != nil {
-			return must(g.UploadQ8(q.q8))
-		}
-		return must(g.UploadQ4(q.q4))
-	}
+	up := func(q *qmat) gpuMat { return must(tryUp(g, q)) }
 	for i := range m.blocks {
 		b := &m.blocks[i]
-		if b.qQKV == nil || (b.qQKV.q8 == nil && b.qQKV.q4 == nil) {
+		if b.qQKV == nil || !gpuWidth(b.qQKV) {
 			return nil, fmt.Errorf("gpu decode needs quantized weights (run with -q8 or -q4)")
+		}
+		for _, q := range []*qmat{b.qQKV, b.qo, b.qGU, b.qDown} {
+			if q != nil && !gpuWidth(q) {
+				return nil, errNoGPUWidth
+			}
 		}
 		// A big model spends half a minute here; say how far along it is
 		// rather than leaving the terminal silent.

@@ -235,7 +235,7 @@ func Open(o Options) (*Engine, error) {
 				o.GPU = false
 			}
 		}
-		model, tok, err = loadGGUF(o.GGUF, o.Bits, !o.GPU && !o.Requant, !o.NoCache, vlog)
+		model, tok, err = loadGGUF(o.GGUF, o.Bits, !o.GPU && !o.Requant, !o.Requant, !o.NoCache, vlog)
 		if err != nil {
 			return nil, err
 		}
@@ -274,7 +274,8 @@ func Open(o Options) (*Engine, error) {
 	// and the GPU path has no kernel for it. Both say so rather than
 	// producing nonsense.
 	if model.hasDelta() {
-		if o.GPU {
+		// Qwen4 has a device path of its own (qwen4gpu.go).
+		if o.GPU && model.x4 == nil {
 			return nil, fmt.Errorf("%s runs its linear-attention layers on the CPU only", model.cfg.ModelType)
 		}
 		if o.Draft != "" {
@@ -293,6 +294,9 @@ func Open(o Options) (*Engine, error) {
 	}
 	if model.layout == "ternary" {
 		how = "ternary"
+	}
+	if strings.HasSuffix(model.layout, "i-quants as stored") {
+		how += " + i-quants as stored"
 	}
 	fmt.Fprintf(o.Log, "loaded %s (%d layers, hidden %d) as %s in %v\n",
 		model.cfg.ModelType, model.cfg.Layers, model.cfg.HiddenSize, how, time.Since(start).Round(time.Millisecond))
@@ -403,6 +407,30 @@ func Open(o Options) (*Engine, error) {
 	e.reset = model.reset
 	e.truncate = model.truncate
 
+	if o.GPU && model.x4 != nil {
+		g, err := gpu.Open(gpu.HighPerformance)
+		if err != nil {
+			return nil, err
+		}
+		// The caches are float32 on the device; past QSA's 2048 the
+		// attention drifts from the reference anyway.
+		e.nCtx = min(e.nCtx, 8192)
+		fmt.Fprintf(vlog, "uploading %d layers and a %d-position kv cache to %s\n", model.cfg.Layers, e.nCtx, g.Name())
+		start := time.Now()
+		gx, err := newGPUX4(model, g, e.nCtx, o.Log, vlog)
+		if err != nil {
+			g.Close()
+			return nil, err
+		}
+		fmt.Fprintf(o.Log, "uploaded to %s in %v\n", g.Name(), time.Since(start).Round(time.Millisecond))
+		e.g = g
+		e.prefill, e.step = gx.prefill, gx.step
+		e.reset = func() {
+			model.reset()
+			gx.reset()
+		}
+		return e, nil
+	}
 	if o.GPU {
 		if o.Bits == 0 {
 			return nil, fmt.Errorf("GPU decoding requires quantized weights")
@@ -549,9 +577,15 @@ func (e *Engine) generate(w io.Writer, limit int) (int, string) {
 	// A gemma4 opens its thinking channel whether or not thinking was
 	// asked for, and an empty one in front of every answer is noise.
 	// -think puts it back, since then it is what the reader wanted.
-	if f := e.thoughtFilter(w, false); f != nil {
+	// A template that opens the block in the prompt (Qwen4, ifm) leaves
+	// only the close tag in the stream; -think shows the block whole, so
+	// the open tag goes out first.
+	opened := e.tm.reasonOpen != "" && strings.HasSuffix(e.tm.asstPrefill, e.tm.reasonOpen)
+	if f := e.thoughtFilter(w, opened); f != nil {
 		defer f.flush()
 		w = f
+	} else if opened && e.opts.Think {
+		io.WriteString(w, e.tm.reasonOpen)
 	}
 	return e.sample(w, limit)
 }
@@ -2136,6 +2170,23 @@ func templateFor(modelType string, think bool) tmpl {
 		} else {
 			t.asstPrefill = "<think>\n\n</think>\n\n"
 		}
+	}
+	// Qwen4 opens every prompt with a system turn of its own naming the
+	// reasoning effort, and closes an empty think block with no newlines.
+	if modelType == "qwen4exp" {
+		t.toolCalls = "qwen3xml"
+		effort := "off"
+		if think {
+			// The prompt opens the block, so the turn starts inside it
+			// and the engine reads the reasoning as reasoning.
+			effort = "high"
+			t.reasonOpen, t.reasonClose = "<think>", "</think>"
+			t.asstPrefill = t.reasonOpen
+		} else {
+			t.asstPrefill = "<think></think>"
+		}
+		t.bos = "<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n"
+		return t
 	}
 	// Qwen3.5 left the Hermes convention its predecessors speak: its
 	// tools block is a system turn of its own, and a call is nested XML

@@ -2931,6 +2931,17 @@ type gpuPipelines struct {
 	layAttnF16, layRowsToF16                       uintptr
 	qmatmulSK, qmatmulSKR, layQmatmulSK            uintptr
 	layQmatmulSKR                                  uintptr
+	// The i-quant kernels, one per type, built as UploadIQ first meets
+	// the type, and the codebook tables they share (see wgpu_iq.go).
+	iqPipes map[uint32]iqPipe
+	iqTab   uintptr
+	// The multi-row kernels' int8 activations, grown as needed.
+	q8x     uintptr
+	q8xSize uint64
+	// Kernels compiled from caller WGSL, and their modules (see
+	// wgpu_kernel.go).
+	kernels []*Kernel
+	kmods   []uintptr
 }
 
 // initPipelines compiles every kernel from g.module; the caller holds
@@ -3045,6 +3056,8 @@ func (g *Device) initPipelines() error {
 // releasePipelines drops every pipeline and layout; the caller holds
 // wgpuMu.
 func (g *Device) releasePipelines() {
+	g.releaseIQ()
+	g.releaseKernels()
 	for _, h := range []uintptr{
 		g.pipes.layMatmul, g.pipes.layMatmulT, g.pipes.layMatmulS,
 		g.pipes.layMatmulTS, g.pipes.layScale, g.pipes.laySoftmax, g.pipes.layAttn,
@@ -3088,6 +3101,11 @@ func (g *Device) dispatch(pipe, bindGroup uintptr, x, y, z uint32) error {
 	// dozen burn milliseconds. Buffer copies end the pass (endBatchPass);
 	// the next dispatch reopens it.
 	var pass uintptr
+	if g.prof != nil && g.batchEnc != 0 {
+		// Profiling: each dispatch its own pass, timed at its ends.
+		g.endBatchPass()
+		g.batchPass = g.prof.begin(encoder)
+	}
 	if g.batchEnc != 0 {
 		if g.batchPass == 0 {
 			g.batchPass = fnEncoderBeginComputePass(encoder, nil)
@@ -3099,6 +3117,9 @@ func (g *Device) dispatch(pipe, bindGroup uintptr, x, y, z uint32) error {
 	fnPassSetPipeline(pass, pipe)
 	fnPassSetBindGroup(pass, 0, bindGroup, 0, nil)
 	fnPassDispatch(pass, x, y, z)
+	if g.prof != nil && g.batchEnc != 0 {
+		g.endBatchPass()
+	}
 	if g.batchEnc != 0 {
 		if uncapturedCB != "" {
 			return fmt.Errorf("tensai: gpu dispatch failed: %s", uncapturedCB)
@@ -3243,12 +3264,18 @@ func (g *Device) flushLocked() error {
 	}
 	encoder := g.batchEnc
 	g.batchEnc = 0
+	if g.prof != nil {
+		g.prof.resolve(encoder)
+	}
 	cmd := fnEncoderFinish(encoder, nil)
 	fnCmdEncoderRelease(encoder)
 	fnQueueSubmit(g.queue, 1, unsafe.Pointer(&cmd))
 	fnCmdBufferRelease(cmd)
 	fnDevicePoll(g.device, 0, nil)
 	g.drainPending()
+	if g.prof != nil {
+		g.prof.collect(g)
+	}
 	if uncapturedCB != "" {
 		return fmt.Errorf("tensai: gpu batch failed: %s", uncapturedCB)
 	}
@@ -6011,12 +6038,33 @@ func (g *Device) UploadQ4(q *quant.Q4Matrix) (*Q4Matrix, error) {
 	// A row pair owns its stretch of the packed words, so the walk splits
 	// across workers cleanly. It is a billion iterations on a small model
 	// and was most of what -gpu spent getting started.
+	// Rows 2*i2 and 2*i2+1 share a byte in the CPU layout too, low nibble
+	// and high, so a full pair is that byte as it stands: column j's sits
+	// at tile j/32, two bytes a column. Only an odd final row needs the
+	// pad nibble built by hand.
+	const q4Tile = 32 // quant's column tile
 	packed := make([]uint32, pairs*words)
+	quads := (q.Rows + 3) / 4
 	workpool.Bulk(pairs, 1, func(lo, hi int) {
 		for i2 := lo; i2 < hi; i2++ {
-			for j := 0; j < q.Cols; j++ {
-				b := nib(2*i2, j) | nib(2*i2+1, j)<<4
-				packed[i2*words+j/4] |= b << (8 * (j % 4))
+			dst := packed[i2*words : (i2+1)*words]
+			if 2*i2+1 >= q.Rows {
+				for j := 0; j < q.Cols; j++ {
+					dst[j/4] |= (nib(2*i2, j) | nib(2*i2+1, j)<<4) << (8 * (j % 4))
+				}
+				continue
+			}
+			base := (i2/2)*2*q4Tile + i2%2
+			for j0 := 0; j0 < q.Cols; j0 += q4Tile {
+				src := q.Q[(j0/q4Tile)*quads*2*q4Tile+base:]
+				n := min(q4Tile, q.Cols-j0)
+				for jj := 0; jj+4 <= n; jj += 4 {
+					dst[(j0+jj)/4] = uint32(src[2*jj]) | uint32(src[2*jj+2])<<8 |
+						uint32(src[2*jj+4])<<16 | uint32(src[2*jj+6])<<24
+				}
+				for jj := n &^ 3; jj < n; jj++ {
+					dst[(j0+jj)/4] |= uint32(src[2*jj]) << (8 * (jj % 4))
+				}
 			}
 		}
 	})

@@ -55,6 +55,8 @@ type Device struct {
 	name       string
 	maxStorage uint64 // usable bytes per storage buffer, 0 = unknown
 	closed     bool
+	prof       *gpuProf // GPU timestamps per dispatch, see Profile
+	canProf    bool     // the device took timestamp queries inside passes
 }
 
 // Power tells Open which adapter to prefer on machines with more than

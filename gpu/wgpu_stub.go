@@ -4,6 +4,7 @@ package gpu
 
 import (
 	"errors"
+	"time"
 
 	"github.com/mattn/tensai"
 	"github.com/mattn/tensai/quant"
@@ -285,5 +286,117 @@ func (q *Q4Matrix) Shape() (int, int) { return 0, 0 }
 // Free is a no-op in builds without the wgpu tag.
 func (q *Q4Matrix) Free() {}
 
+// IQMatrix is a Device-resident i-quant weight matrix. This build has it
+// disabled; build with -tags wgpu or -tags wgpu24 to enable it.
+type IQMatrix struct{}
+
+// UploadIQ always fails in builds without the wgpu tag.
+func (g *Device) UploadIQ(q *quant.IQMatrix) (*IQMatrix, error) { return nil, errNoWGPU }
+
+// MatMul always fails in builds without the wgpu tag.
+func (q *IQMatrix) MatMul(x *Tensor) (*Tensor, error) { return nil, errNoWGPU }
+
+// MatMulOpts always fails in builds without the wgpu tag.
+func (q *IQMatrix) MatMulOpts(x, bias, dst *Tensor) (*Tensor, error) { return nil, errNoWGPU }
+
+// MatMulRMSNorm always fails in builds without the wgpu tag.
+func (q *IQMatrix) MatMulRMSNorm(x, norm *Tensor, eps float64, bias, dst *Tensor) (*Tensor, error) {
+	return nil, errNoWGPU
+}
+
+// Shape returns zeros in builds without the wgpu tag.
+func (q *IQMatrix) Shape() (int, int) { return 0, 0 }
+
+// Free is a no-op in builds without the wgpu tag.
+func (q *IQMatrix) Free() {}
+
 // RMSNormEach always fails in builds without the wgpu tag.
 func (t *Tensor) RMSNormEach(w *Tensor, eps float64) (*Tensor, error) { return nil, errNoWGPU }
+
+// IQExperts is a Device-resident bank of i-quant experts. This build has
+// it disabled; build with -tags wgpu or -tags wgpu24 to enable it.
+type IQExperts struct{}
+
+// UploadIQExperts always fails in builds without the wgpu tag.
+func (g *Device) UploadIQExperts(t uint32, rows, cols int, experts [][]byte) (*IQExperts, error) {
+	return nil, errNoWGPU
+}
+
+// Bytes returns zero in builds without the wgpu tag.
+func (q *IQExperts) Bytes() uint64 { return 0 }
+
+// Free is a no-op in builds without the wgpu tag.
+func (q *IQExperts) Free() {}
+
+// MatMulPicked always fails in builds without the wgpu tag.
+func (q *IQExperts) MatMulPicked(x, ids *Tensor, picks int, perPick bool, out *Tensor, ocols, coff int) error {
+	return errNoWGPU
+}
+
+// MatMulMixed always fails in builds without the wgpu tag.
+func (q *IQExperts) MatMulMixed(x, ids, w *Tensor, picks int, out *Tensor, acc bool) error {
+	return errNoWGPU
+}
+
+// Kernel is a compute entry point compiled from caller WGSL. This build
+// has it disabled; build with -tags wgpu or -tags wgpu24 to enable it.
+type Kernel struct{}
+
+// Params is a kernel's uniform of sixteen 32-bit words.
+type Params [16]uint32
+
+// Compile always fails in builds without the wgpu tag.
+func (g *Device) Compile(src string, entries ...string) ([]*Kernel, error) { return nil, errNoWGPU }
+
+// Dispatch always fails in builds without the wgpu tag.
+func (k *Kernel) Dispatch(p Params, x, y, z int, ts ...*Tensor) error { return errNoWGPU }
+
+// Write always fails in builds without the wgpu tag.
+func (t *Tensor) Write(off int, data []float32) error { return errNoWGPU }
+
+// UploadBlocks always fails in builds without the wgpu tag.
+func (g *Device) UploadBlocks(t uint32, rows, cols int, data []byte) (*IQMatrix, error) {
+	return nil, errNoWGPU
+}
+
+// Profile is unavailable without the wgpu tag.
+func (g *Device) Profile(on bool) error { return errNoWGPU }
+
+// ProfileLabel is a no-op without the wgpu tag.
+func (g *Device) ProfileLabel(s string) {}
+
+// ProfileEntry is one label's share of the profiled time.
+type ProfileEntry struct {
+	Label string
+	Time  time.Duration
+	Count int
+}
+
+// ProfileReport is empty without the wgpu tag.
+func (g *Device) ProfileReport() []ProfileEntry { return nil }
+
+// MatMulGLU reports that GPU support is disabled.
+func (q *IQMatrix) MatMulGLU(x, dst *Tensor) (*Tensor, error) { return nil, errNoWGPU }
+
+// MatMulCombine reports that GPU support is disabled.
+func (q *IQMatrix) MatMulCombine(x, res, inj *Tensor, streams int) error { return errNoWGPU }
+
+// MatMulMixedGLU reports that GPU support is disabled.
+func (q *IQExperts) MatMulMixedGLU(x, ids, w *Tensor, picks int, out *Tensor, acc bool) error {
+	return errNoWGPU
+}
+
+// MatMulMixedRows reports that GPU support is disabled.
+func (q *IQExperts) MatMulMixedRows(x, ids, w *Tensor, picks, tokens int, out *Tensor, glu, acc bool) error {
+	return errNoWGPU
+}
+
+// MatMulPickedRows reports that GPU support is disabled.
+func (q *IQExperts) MatMulPickedRows(x, ids *Tensor, picks, tokens int, out *Tensor, ocols, coff int) error {
+	return errNoWGPU
+}
+
+// MatMulGrouped reports that GPU support is disabled.
+func (q *IQExperts) MatMulGrouped(x, groups *Tensor, maxGroups, perRow, xrows int, glu, single bool, out *Tensor, ocols, coff int) error {
+	return errNoWGPU
+}

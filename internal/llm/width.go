@@ -26,6 +26,11 @@ func pickBits(stored string, params int64, avail int64) (int, string) {
 		return 4, stored + " blocks repack into int4 as they are"
 	case "PTQ1_0", "PQ2_0":
 		return 8, stored + " blocks are ternary whatever the width"
+	case "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S":
+		// The i-quants multiply as stored whatever the width; it only
+		// governs the few tensors in other encodings, and a file that
+		// chose under three bits a weight gains nothing from int8 there.
+		return 4, stored + " blocks multiply as stored; the rest repacks into int4"
 	}
 	// int8 wants the weights plus a quarter for scales and sums, and the
 	// context and the activations on top; half a gigabyte covers a

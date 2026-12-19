@@ -41,7 +41,7 @@ func TestModelInvariants(t *testing.T) {
 			continue
 		}
 		t.Run("gguf/"+filepath.Base(path), func(t *testing.T) {
-			m, tok, err := loadGGUF(path, 4, true, false, io.Discard)
+			m, tok, err := loadGGUF(path, 4, true, true, false, io.Discard)
 			if err != nil {
 				t.Skip(err)
 			}
@@ -54,7 +54,7 @@ func TestModelInvariants(t *testing.T) {
 			// bits expand eightfold, so a 2.5 GiB file would want twenty
 			// gigabytes of memory to check.
 			if st.Size() < 700<<20 {
-				plain, _, err := loadGGUF(path, 0, true, false, io.Discard)
+				plain, _, err := loadGGUF(path, 0, true, true, false, io.Discard)
 				if err != nil {
 					t.Fatalf("float32 load: %v", err)
 				}
@@ -68,7 +68,7 @@ func TestModelInvariants(t *testing.T) {
 			}
 			// The repack cache stores the repacked bytes, so a cached
 			// load holds the same weights and must answer identically.
-			cached, _, err := loadGGUF(path, 4, true, true, io.Discard)
+			cached, _, err := loadGGUF(path, 4, true, true, true, io.Discard)
 			if err != nil {
 				t.Fatalf("cached load: %v", err)
 			}
@@ -139,7 +139,7 @@ func TestDeviceMatchesCPU(t *testing.T) {
 			continue
 		}
 		t.Run(filepath.Base(path), func(t *testing.T) {
-			f, tok, err := loadGGUF(path, 0, false, false, io.Discard)
+			f, tok, err := loadGGUF(path, 0, false, true, false, io.Discard)
 			if err != nil {
 				t.Skip(err)
 			}
@@ -154,7 +154,7 @@ func TestDeviceMatchesCPU(t *testing.T) {
 			f = nil
 			// -gpu loads with direct off, so the cpu side has to as
 			// well or the two would be comparing different weights.
-			m, _, err := loadGGUF(path, 4, false, false, io.Discard)
+			m, _, err := loadGGUF(path, 4, false, true, false, io.Discard)
 			if err != nil {
 				t.Skip(err)
 			}
