@@ -5,41 +5,154 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>tensai</title>
 <style>
-:root { color-scheme: light dark; }
-body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 0 auto; padding: 1rem;
-       display: flex; flex-direction: column; height: 100vh; box-sizing: border-box; }
-h1 { font-size: 1.2rem; margin: 0 0 .5rem; } h1 small { font-weight: normal; opacity: .6; }
-#chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: .5rem; padding: .25rem 0; }
-.msg { white-space: pre-wrap; border-radius: 8px; padding: .5rem .75rem; max-width: 85%; }
-.user { align-self: flex-end; background: color-mix(in srgb, currentColor 12%, transparent); }
-.assistant { align-self: flex-start; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); }
-.err { color: #c33; }
-.meta { align-self: flex-start; font-size: .75rem; opacity: .6; margin-top: -.25rem; font-variant-numeric: tabular-nums; }
-form { display: flex; gap: .5rem; align-items: flex-end; margin-top: .5rem; }
-textarea { flex: 1; font: inherit; padding: .5rem; min-height: 2.5rem; max-height: 10rem; resize: vertical; }
-.row { display: flex; gap: 1rem; align-items: center; margin-top: .25rem; flex-wrap: wrap;
-       font-size: .85rem; opacity: .8; }
-#key-row { display: none; }
-button { font: inherit; padding: .3rem 1rem; }
-input[type=password] { font: inherit; }
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9; --surface: #ffffff; --raised: #eef0f4; --line: #e1e4ea;
+  --text: #1b1e24; --muted: #6b7280; --accent: #5b6cff; --accent-2: #22b8cf;
+  --user: #5b6cff; --user-text: #ffffff; --code: #f3f4f7; --err: #d64545;
+  --shadow: 0 1px 2px rgb(0 0 0 / .04), 0 8px 24px rgb(0 0 0 / .06);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1014; --surface: #161920; --raised: #1d212a; --line: #272c36;
+    --text: #e7e9ee; --muted: #8a93a5; --accent: #7b8aff; --accent-2: #3cc8dc;
+    --user: #3b4bd8; --user-text: #f2f4ff; --code: #12151b; --err: #ff7070;
+    --shadow: 0 1px 2px rgb(0 0 0 / .3), 0 12px 32px rgb(0 0 0 / .35);
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; display: flex; flex-direction: column; background: var(--bg); color: var(--text);
+       font: 15px/1.6 system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", sans-serif;
+       -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; cursor: pointer; }
+
+/* The bar along the top: the name, the model, and the actions. */
+header { display: flex; align-items: center; gap: .75rem; padding: .7rem 1.25rem;
+         border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--surface) 85%, transparent);
+         backdrop-filter: blur(8px); }
+.logo { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center;
+        background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff;
+        font-weight: 700; font-size: 15px; }
+.brand { font-weight: 650; letter-spacing: .01em; }
+#model { font-size: .78rem; color: var(--muted); border: 1px solid var(--line); border-radius: 999px;
+         padding: .1rem .6rem; }
+#model:empty { display: none; }
+.spacer { flex: 1; }
+.ghost { background: none; border: 1px solid var(--line); border-radius: 8px; padding: .3rem .8rem;
+         font-size: .85rem; color: var(--muted); }
+.ghost:hover { color: var(--text); background: var(--raised); }
+
+/* The conversation, centered in a column however wide the window. */
+#chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 1.1rem;
+        padding: 1.5rem max(1.25rem, calc((100% - 50rem) / 2)) 1rem; scroll-behavior: smooth; }
+#empty { margin: auto; text-align: center; color: var(--muted); }
+#empty .logo { width: 48px; height: 48px; border-radius: 14px; font-size: 24px; margin: 0 auto 1rem; }
+#empty h2 { color: var(--text); font-size: 1.35rem; font-weight: 600; margin: 0 0 .25rem; }
+#empty p { margin: 0; font-size: .9rem; }
+#chat:not(:has(.msg)) { justify-content: center; }
+#chat:has(.msg) #empty { display: none; }
+
+.msg { min-width: 0; overflow-wrap: anywhere; }
+.user { align-self: flex-end; max-width: 80%; white-space: pre-wrap; background: var(--user); color: var(--user-text);
+        padding: .55rem .95rem; border-radius: 18px 18px 4px 18px; box-shadow: var(--shadow); }
+/* An answer takes the full width from its first token, so the box does
+   not widen under the reader as the text streams in. */
+.assistant { align-self: stretch; padding-left: 2.4rem; position: relative; }
+.assistant::before { content: "t"; position: absolute; left: 0; top: .1rem; width: 26px; height: 26px;
+                     border-radius: 8px; display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 13px;
+                     background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
+.err { color: var(--err); }
+.meta { align-self: flex-start; margin: -.6rem 0 0 2.4rem; font-size: .72rem; color: var(--muted);
+        font-variant-numeric: tabular-nums; display: flex; gap: .4rem; flex-wrap: wrap; }
+.meta:empty { display: none; }
+.meta span { background: var(--raised); border-radius: 999px; padding: .05rem .55rem; }
+.meta .rate { color: var(--accent); font-weight: 600; }
+
+/* Waiting for the first token. */
+.typing { display: inline-flex; gap: 4px; padding: .5rem 0; }
+.typing i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite; }
+.typing i:nth-child(2) { animation-delay: .2s; } .typing i:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 0%, 80%, 100% { opacity: .25; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-2px); } }
+
+/* Markdown in an answer. */
+.md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+.md p, .md ul, .md ol, .md blockquote, .md table, .md .code { margin: .6rem 0; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 1.1rem 0 .45rem; line-height: 1.3; font-weight: 650; }
+.md h1 { font-size: 1.35rem; } .md h2 { font-size: 1.18rem; } .md h3 { font-size: 1.05rem; } .md h4, .md h5, .md h6 { font-size: 1rem; }
+.md ul, .md ol { padding-left: 1.4rem; } .md li { margin: .15rem 0; } .md li::marker { color: var(--muted); }
+.md a { color: var(--accent); text-decoration: none; } .md a:hover { text-decoration: underline; }
+.md code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: .87em;
+           background: var(--raised); border-radius: 5px; padding: .1rem .35rem; }
+.md .code { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--code); }
+.md .code-head { display: flex; align-items: center; justify-content: space-between; padding: .3rem .5rem .3rem .85rem;
+                 font-size: .75rem; color: var(--muted); border-bottom: 1px solid var(--line); background: var(--raised); }
+.md .copy { background: none; border: none; color: var(--muted); font-size: .75rem; padding: .1rem .4rem; border-radius: 5px; }
+.md .copy:hover { color: var(--text); background: var(--line); }
+.md pre { margin: 0; padding: .8rem .95rem; overflow-x: auto; }
+.md pre code { background: none; padding: 0; font-size: .84rem; line-height: 1.55; white-space: pre; font-variant-ligatures: none; }
+.md blockquote { border-left: 3px solid var(--accent); padding: .1rem 0 .1rem .9rem; color: var(--muted); }
+.md table { border-collapse: collapse; font-size: .92em; display: block; overflow-x: auto; }
+.md th, .md td { border: 1px solid var(--line); padding: .35rem .7rem; text-align: left; }
+.md th { background: var(--raised); font-weight: 600; }
+.md hr { border: none; border-top: 1px solid var(--line); margin: 1rem 0; }
+
+/* The composer: one rounded card with the message box and its controls. */
+footer { padding: .5rem max(1.25rem, calc((100% - 50rem) / 2)) 1.1rem; }
+form { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow);
+       padding: .6rem .6rem .5rem .9rem; transition: border-color .15s; }
+form:focus-within { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); }
+textarea { width: 100%; border: none; outline: none; resize: none; background: none; color: inherit;
+           font: inherit; min-height: 1.6rem; max-height: 12rem; padding: .2rem 0; display: block; }
+textarea::placeholder { color: var(--muted); }
+.controls { display: flex; align-items: center; gap: .75rem; margin-top: .35rem; font-size: .8rem; color: var(--muted); }
+.controls label { display: flex; align-items: center; gap: .5rem; }
+input[type=range] { width: 7rem; accent-color: var(--accent); }
+#tempv { font-variant-numeric: tabular-nums; min-width: 1.6rem; }
+#send { width: 36px; height: 36px; border-radius: 10px; border: none; display: grid; place-items: center;
+        background: var(--accent); color: #fff; transition: transform .1s, opacity .15s; }
+#send:hover { transform: translateY(-1px); }
+#send:disabled { opacity: .4; cursor: default; transform: none; }
+.hint { text-align: center; font-size: .72rem; color: var(--muted); margin-top: .5rem; }
+#key-row { display: none; align-items: center; gap: .5rem; margin-top: .5rem; font-size: .85rem; }
+#key { font: inherit; background: var(--surface); color: inherit; border: 1px solid var(--line);
+       border-radius: 8px; padding: .3rem .6rem; }
 </style>
 </head>
 <body>
-<h1>tensai <small id="model"></small></h1>
-<div id="chat"></div>
-<form id="form">
-  <textarea id="prompt" placeholder="Message (Enter to send, Shift+Enter for a newline)"></textarea>
-  <button id="send" type="submit">Send</button>
-</form>
-<div class="row">
-  <label>temp <input id="temp" type="range" min="0" max="1.5" step="0.1" value="0.7">
-  <span id="tempv">0.7</span></label>
-  <button id="clear" type="button">Clear</button>
+<header>
+  <div class="logo">t</div>
+  <span class="brand">tensai</span>
+  <span id="model"></span>
+  <span class="spacer"></span>
+  <button id="clear" class="ghost" type="button">New chat</button>
+</header>
+<div id="chat">
+  <div id="empty">
+    <div class="logo">t</div>
+    <h2>What can I help with?</h2>
+    <p>Running locally with tensai</p>
+  </div>
 </div>
-<div class="row" id="key-row">
-  <label>API key <input id="key" type="password"></label>
-  <button id="savekey" type="button">Save</button>
-</div>
+<footer>
+  <form id="form">
+    <textarea id="prompt" rows="1" placeholder="Message tensai"></textarea>
+    <div class="controls">
+      <label>temperature <input id="temp" type="range" min="0" max="1.5" step="0.1" value="0">
+      <span id="tempv">0</span></label>
+      <span class="spacer"></span>
+      <button id="send" type="submit" aria-label="Send" title="Send">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+             stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+      </button>
+    </div>
+  </form>
+  <div id="key-row">
+    <label>API key <input id="key" type="password"></label>
+    <button id="savekey" class="ghost" type="button">Save</button>
+  </div>
+  <div class="hint">Enter to send · Shift+Enter for a new line</div>
+</footer>
 <script>
 const $ = id => document.getElementById(id);
 const messages = [];
@@ -59,8 +172,26 @@ $("savekey").onclick = () => {
 $("temp").oninput = () => $("tempv").textContent = $("temp").value;
 $("clear").onclick = () => {
   messages.length = 0;
-  $("chat").replaceChildren();
+  $("chat").replaceChildren($("empty"));
+  $("prompt").focus();
 };
+// The message box grows with what is typed, up to its cap.
+const grow = () => {
+  const t = $("prompt");
+  t.style.height = "auto";
+  t.style.height = t.scrollHeight + "px";
+};
+$("prompt").addEventListener("input", grow);
+// A code block's Copy button copies the block.
+$("chat").addEventListener("click", e => {
+  const b = e.target.closest?.(".copy");
+  if (!b) return;
+  const code = b.closest(".code").querySelector("code").textContent;
+  navigator.clipboard?.writeText(code).then(() => {
+    b.textContent = "Copied";
+    setTimeout(() => b.textContent = "Copy", 1200);
+  });
+});
 
 function bubble(role) {
   const d = document.createElement("div");
@@ -69,13 +200,93 @@ function bubble(role) {
   return d;
 }
 const scroll = () => { $("chat").scrollTop = $("chat").scrollHeight; };
+const chip = (s, cls) => '<span' + (cls ? ' class="' + cls + '"' : "") + ">" + s + "</span>";
+
+const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+function inline(s) {
+  const codes = [];
+  s = s.replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return "\u0000" + (codes.length - 1) + "\u0000"; });
+  s = esc(s)
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_]+)__/g, "<strong>$1</strong>")
+    .replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, "$1<em>$2</em>")
+    .replace(/~~([^~]+)~~/g, "<del>$1</del>");
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => "<code>" + esc(codes[i]) + "</code>");
+}
+function markdown(src) {
+  const lines = src.replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+  const isBlockStart = l => /^(```|~~~|#{1,6}\s|>|\s*([-*+]|\d+[.)])\s|\s*(---|\*\*\*|___)\s*$|\|)/.test(l);
+  while (i < lines.length) {
+    const l = lines[i];
+    let m;
+    if ((m = l.match(/^\s*(```|~~~)\s*([\w+#.-]*)/))) {
+      const fence = m[1], body = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith(fence)) body.push(lines[i++]);
+      i++;
+      out.push('<div class="code"><div class="code-head"><span>' + esc(m[2] || "code") +
+        '</span><button type="button" class="copy">Copy</button></div><pre><code>' + esc(body.join("\n")) + "</code></pre></div>");
+    } else if ((m = l.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/))) {
+      out.push("<h" + m[1].length + ">" + inline(m[2]) + "</h" + m[1].length + ">");
+      i++;
+    } else if (/^\s*(---|\*\*\*|___)\s*$/.test(l)) {
+      out.push("<hr>");
+      i++;
+    } else if (/^\s*>/.test(l)) {
+      const body = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) body.push(lines[i++].replace(/^\s*>\s?/, ""));
+      out.push("<blockquote>" + markdown(body.join("\n")) + "</blockquote>");
+    } else if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const cells = r => r.trim().replace(/^\||\|$/g, "").split("|").map(c => inline(c.trim()));
+      let h = "<table><tr>" + cells(l).map(c => "<th>" + c + "</th>").join("") + "</tr>";
+      i += 2;
+      while (i < lines.length && /^\s*\|/.test(lines[i])) h += "<tr>" + cells(lines[i++]).map(c => "<td>" + c + "</td>").join("") + "</tr>";
+      out.push(h + "</table>");
+    } else if ((m = l.match(/^(\s*)([-*+]|\d+[.)])\s+/))) {
+      // A list runs while its items and their indented continuations do;
+      // deeper-indented items make a nested list.
+      const base = m[1].length, ordered = /\d/.test(m[2]);
+      const items = [];
+      while (i < lines.length) {
+        const li = lines[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+        if (li && li[1].length <= base + 1 && li[1].length >= base) {
+          items.push([li[3]]);
+          i++;
+        } else if (items.length && lines[i].trim() !== "" && /^\s+/.test(lines[i])) {
+          items[items.length - 1].push(lines[i].slice(Math.min(base + 2, lines[i].search(/\S/))));
+          i++;
+        } else if (items.length && lines[i].trim() === "" && i + 1 < lines.length &&
+                   /^(\s*)([-*+]|\d+[.)])\s+/.test(lines[i + 1]) && lines[i + 1].search(/\S/) >= base) {
+          i++;
+        } else break;
+      }
+      const tag = ordered ? "ol" : "ul";
+      const start = ordered && parseInt(m[2]) !== 1 ? ' start="' + parseInt(m[2]) + '"' : "";
+      out.push("<" + tag + start + ">" + items.map(it => {
+        const [first, ...rest] = it;
+        return "<li>" + inline(first) + (rest.length ? markdown(rest.join("\n")) : "") + "</li>";
+      }).join("") + "</" + tag + ">");
+    } else if (l.trim() === "") {
+      i++;
+    } else {
+      const body = [];
+      while (i < lines.length && lines[i].trim() !== "" && !(body.length && isBlockStart(lines[i]))) body.push(lines[i++]);
+      out.push("<p>" + body.map(inline).join("<br>") + "</p>");
+    }
+  }
+  return out.join("");
+}
 
 async function load() {
   try {
     const r = await fetch("v1/models", { headers: headers() });
     if (r.status === 401) return needKey();
     const d = await r.json();
-    $("model").textContent = d.data?.[0]?.id || "";
+    const id = d.data?.[0]?.id || "";
+    $("model").textContent = id === "tensai" ? "" : id;
   } catch {}
 }
 load();
@@ -101,16 +312,19 @@ $("form").onsubmit = async e => {
   const text = $("prompt").value.trim();
   if (!text || $("send").disabled) return;
   $("prompt").value = "";
+  grow();
   $("send").disabled = true;
   messages.push({ role: "user", content: text });
   bubble("user").textContent = text;
   const out = bubble("assistant");
+  out.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
   const meta = bubble("meta");
   meta.className = "meta";
   scroll();
   // Until the server reports its own timings, a live rate from the
   // chunks seen so far: each carries about one token.
-  let first = 0, chunks = 0;
+  let first = 0, chunks = 0, answer = "";
+  out.classList.add("md");
   try {
     const r = await fetch("v1/chat/completions", {
       method: "POST",
@@ -127,6 +341,7 @@ $("form").onsubmit = async e => {
       needKey();
       messages.pop();
       $("prompt").value = text;
+      out.classList.remove("md");
       out.textContent = "unauthorized: enter the API key";
       out.classList.add("err");
       return;
@@ -134,6 +349,7 @@ $("form").onsubmit = async e => {
     if (!r.ok) {
       messages.pop();
       $("prompt").value = text;
+      out.classList.remove("md");
       out.textContent = r.status + " " + await r.text();
       out.classList.add("err");
       return;
@@ -157,22 +373,25 @@ $("form").onsubmit = async e => {
             const now = performance.now();
             if (!first) first = now;
             chunks++;
-            out.textContent += piece;
-            if (chunks > 1) meta.textContent = "~" + ((chunks - 1) / ((now - first) / 1000)).toFixed(1) + " tok/s";
+            answer += piece;
+            out.innerHTML = markdown(answer);
+            if (chunks > 1) meta.innerHTML = chip("~" + ((chunks - 1) / ((now - first) / 1000)).toFixed(1) + " tok/s", "rate");
           }
           const t = c.timings;
           if (t) {
-            meta.textContent = t.predicted_n + " tokens, " + t.predicted_per_second.toFixed(1) + " tok/s" +
-              (t.prompt_n > 0 ? " \u00b7 prompt " + t.prompt_n + " tokens, " + t.prompt_per_second.toFixed(1) + " tok/s" : "");
+            meta.innerHTML = chip(t.predicted_per_second.toFixed(1) + " tok/s", "rate") + chip(t.predicted_n + " tokens") +
+              (t.prompt_n > 0 ? chip("prompt " + t.prompt_n + " tokens at " + t.prompt_per_second.toFixed(0) + " tok/s") : "");
           }
           scroll();
         } catch {}
       }
     }
-    messages.push({ role: "assistant", content: out.textContent });
+    if (!answer) out.innerHTML = "";
+    messages.push({ role: "assistant", content: answer });
   } catch (err) {
     messages.pop();
     $("prompt").value = text;
+    out.classList.remove("md");
     out.textContent = String(err);
     out.classList.add("err");
   } finally {
