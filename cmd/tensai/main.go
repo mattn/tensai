@@ -170,7 +170,7 @@ func resolveModel(o *llm.Options, ref string) error {
 	}
 	// org/repo/file.gguf names one file in a Hugging Face repo: download
 	// it into the cache root, where the listing and a bare name find it.
-	if strings.HasSuffix(ref, ".gguf") && !filepath.IsAbs(ref) && strings.Count(ref, "/") == 2 {
+	if strings.HasSuffix(ref, ".gguf") && !filepath.IsAbs(ref) && strings.Count(ref, "/") >= 2 {
 		p, err := llm.FetchGGUF(ref)
 		if err != nil {
 			return err
@@ -757,7 +757,7 @@ func modelsCmd(args []string) error {
 			// The listing may print an org/name — or org/repo/file.gguf
 			// for a downloaded gguf — which is what a user copies; the
 			// cached entry is only ever the last element.
-			if strings.Count(name, "/") == 2 && strings.HasSuffix(name, ".gguf") {
+			if strings.Count(name, "/") >= 2 && strings.HasSuffix(name, ".gguf") {
 				name = name[strings.LastIndex(name, "/")+1:]
 			}
 			if org, base, ok := strings.Cut(name, "/"); ok {

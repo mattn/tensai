@@ -178,13 +178,14 @@ func TestFetchDoesNotRetryNotFound(t *testing.T) {
 
 func TestFetchGGUFRejectsBadRefs(t *testing.T) {
 	for _, ref := range []string{
-		"file.gguf",              // no repo
-		"repo/file.gguf",         // no org
-		"org/repo/sub/file.gguf", // nested path
-		"org/repo/file",          // not a gguf
-		"org//file.gguf",         // empty repo
-		"//file.gguf",            // empty org and repo
-		"org/repo/.gguf",         // no file name
+		"file.gguf",             // no repo
+		"repo/file.gguf",        // no org
+		"org/repo/../file.gguf", // a step out of the repo
+		"org/repo//file.gguf",   // an empty folder
+		"org/repo/file",         // not a gguf
+		"org//file.gguf",        // empty repo
+		"//file.gguf",           // empty org and repo
+		"org/repo/.gguf",        // no file name
 	} {
 		if _, err := FetchGGUF(ref); err == nil {
 			t.Errorf("FetchGGUF(%q): expected an error", ref)
@@ -271,5 +272,48 @@ func TestFetchSendsToken(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "licence") {
 		t.Errorf("error should say what to do about a gated repository: %v", err)
+	}
+}
+
+// TestFetchGGUFFolderAndShards checks that a file in a folder of the repo
+// downloads from there, that a split checkpoint brings its other shards,
+// and that the origin recorded is a reference that fetches it again.
+func TestFetchGGUFFolderAndShards(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.URL.Path)
+		w.Write([]byte("gguf " + r.URL.Path))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	p, err := fetchGGUF(srv.URL+"/", dir, "org/repo/Q1/m-00001-of-00003.gguf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p != filepath.Join(dir, "m-00001-of-00003.gguf") {
+		t.Errorf("path %s", p)
+	}
+	want := []string{"/org/repo/resolve/main/Q1/m-00001-of-00003.gguf",
+		"/org/repo/resolve/main/Q1/m-00002-of-00003.gguf",
+		"/org/repo/resolve/main/Q1/m-00003-of-00003.gguf"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("fetched %v, want %v", got, want)
+	}
+	for i := 1; i <= 3; i++ {
+		n := filepath.Join(dir, fmt.Sprintf("m-%05d-of-00003.gguf", i))
+		if o := GGUFOrigin(n); o != "org/repo/Q1" {
+			t.Errorf("%s: origin %q", n, o)
+		}
+	}
+	// A plain file at the top of the repo, as before.
+	got = nil
+	if _, err := fetchGGUF(srv.URL+"/", dir, "org/repo/x.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "/org/repo/resolve/main/x.gguf" {
+		t.Errorf("fetched %v", got)
+	}
+	if o := GGUFOrigin(filepath.Join(dir, "x.gguf")); o != "org/repo" {
+		t.Errorf("origin %q", o)
 	}
 }

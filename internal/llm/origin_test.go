@@ -66,7 +66,14 @@ func TestGGUFOrigin(t *testing.T) {
 	if got := GGUFOrigin(p); got != "org/repo" {
 		t.Fatalf("got %q, want org/repo", got)
 	}
-	for _, bad := range []string{"norepo", "a/b/c", "..", `or\g/repo`, "org/.."} {
+	// A folder in the repo is part of where the file came from.
+	if err := os.WriteFile(p+originSidecar, []byte("org/repo/dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := GGUFOrigin(p); got != "org/repo/dir" {
+		t.Fatalf("got %q, want org/repo/dir", got)
+	}
+	for _, bad := range []string{"norepo", "a//c", "..", `or\g/repo`, "org/..", "org/repo/../x"} {
 		if err := os.WriteFile(p+originSidecar, []byte(bad), 0o644); err != nil {
 			t.Fatal(err)
 		}

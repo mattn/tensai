@@ -1253,6 +1253,15 @@ func ggufBlocks(g *gpu.Device, f *gguf.File, names ...string) *gpu.IQMatrix {
 		if !ok {
 			id, ok = iqTypes[typ]
 		}
+		if !ok && len(shape) == 2 && shape[1]%32 == 0 && (typ == "BF16" || typ == "F16" || typ == "F32") {
+			// A float matrix goes up as Q8_0, which the device decodes
+			// and which keeps a draft's weights close enough.
+			t, err := f.Tensor(n)
+			if err != nil {
+				panic(err)
+			}
+			raw, id, ok = q8_0Blocks(t.Data), x4BlockTypes["Q8_0"], true
+		}
 		if !ok || len(shape) != 2 {
 			panic(fmt.Sprintf("%s is %s %v, which the device does not decode", n, typ, shape))
 		}
@@ -1724,4 +1733,86 @@ func (gx *gpuX4) setTaps(layers []int) {
 	}
 	gx.feat = must(gx.g.NewZeroTensor(x4MaxRows, len(layers)*gx.m.cfg.HiddenSize))
 	gx.owned = append(gx.owned, gx.feat)
+}
+
+// q8_0Blocks packs floats, a whole number of 32-value blocks, as GGUF's
+// Q8_0: a float16 scale and 32 signed bytes a block.
+func q8_0Blocks(v []float32) []byte {
+	out := make([]byte, 0, len(v)/32*34)
+	for i := 0; i < len(v); i += 32 {
+		b := v[i : i+32]
+		var amax float32
+		for _, x := range b {
+			amax = max(amax, float32(math.Abs(float64(x))))
+		}
+		d := amax / 127
+		h := f32ToF16(d)
+		d = f16ToF32(h)
+		out = append(out, byte(h), byte(h>>8))
+		for _, x := range b {
+			q := 0.0
+			if d != 0 {
+				q = math.Round(float64(x / d))
+			}
+			out = append(out, byte(int8(max(-127, min(127, q)))))
+		}
+	}
+	return out
+}
+
+// f32ToF16 rounds a float32 to the nearest float16, ties to even.
+func f32ToF16(f float32) uint16 {
+	b := math.Float32bits(f)
+	sign := uint16(b>>16) & 0x8000
+	exp := int(b>>23&0xff) - 127 + 15
+	man := b & 0x7fffff
+	switch {
+	case int(b>>23&0xff) == 0xff: // inf or nan
+		if man != 0 {
+			return sign | 0x7e00
+		}
+		return sign | 0x7c00
+	case exp >= 0x1f:
+		return sign | 0x7c00
+	case exp <= 0:
+		if exp < -10 {
+			return sign
+		}
+		man |= 0x800000
+		shift := uint(14 - exp)
+		h := man >> shift
+		rem := man & (1<<shift - 1)
+		half := uint32(1) << (shift - 1)
+		if rem > half || rem == half && h&1 == 1 {
+			h++
+		}
+		return sign | uint16(h)
+	}
+	h := uint32(exp)<<10 | man>>13
+	rem := man & 0x1fff
+	if rem > 0x1000 || rem == 0x1000 && h&1 == 1 {
+		h++ // may carry into the exponent, which is still right
+	}
+	return sign | uint16(h)
+}
+
+// f16ToF32 widens a float16.
+func f16ToF32(h uint16) float32 {
+	sign := uint32(h&0x8000) << 16
+	exp := uint32(h >> 10 & 0x1f)
+	man := uint32(h & 0x3ff)
+	switch {
+	case exp == 0x1f:
+		return math.Float32frombits(sign | 0x7f800000 | man<<13)
+	case exp == 0:
+		if man == 0 {
+			return math.Float32frombits(sign)
+		}
+		f := float32(man) / (1 << 24)
+		if sign != 0 {
+			f = -f
+		}
+		return f
+	}
+	return math.Float32frombits(sign | (exp+127-15)<<23 | man<<13)
 }

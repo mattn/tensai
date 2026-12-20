@@ -1463,56 +1463,99 @@ func fetchOnce(base, dir, name, tmp string) (retry bool, err error) {
 }
 
 // FetchGGUF downloads one GGUF file from a Hugging Face repo — a
-// reference of the form org/repo/file.gguf — into the cache root and
-// returns the local path. The file keeps its own name and lands beside
-// the other cached ggufs, so "tensai models" lists it and a later bare
-// file name finds it. An already-downloaded file returns immediately,
-// and a partial one resumes.
+// reference of the form org/repo/file.gguf, or org/repo/dir/file.gguf
+// for one kept in a folder of the repo — into the cache root and returns
+// the local path. The file keeps its own name and lands beside the other
+// cached ggufs, so "tensai models" lists it and a later bare file name
+// finds it. A split checkpoint (file-00001-of-00003.gguf) brings its
+// other shards along, since it opens only with all of them beside it. An
+// already-downloaded file returns immediately, and a partial one resumes.
 func FetchGGUF(ref string) (string, error) {
-	parts := strings.Split(ref, "/")
-	if len(parts) != 3 || parts[0] == "" || parts[1] == "" ||
-		!strings.HasSuffix(parts[2], ".gguf") || parts[2] == ".gguf" {
-		return "", fmt.Errorf("gguf reference %q is not org/repo/file.gguf", ref)
-	}
-	base := "https://huggingface.co/" + parts[0] + "/" + parts[1] + "/resolve/main/"
-	p, err := fetch(base, CacheRoot(), parts[2])
-	if err == nil {
-		recordGGUFOrigin(p, parts[0]+"/"+parts[1])
-	}
-	return p, err
+	return fetchGGUF("https://huggingface.co/", CacheRoot(), ref)
 }
 
+func fetchGGUF(endpoint, dir, ref string) (string, error) {
+	parts := strings.Split(ref, "/")
+	name := parts[len(parts)-1]
+	if len(parts) < 3 || !strings.HasSuffix(name, ".gguf") || name == ".gguf" || strings.Contains(ref, `\`) {
+		return "", fmt.Errorf("gguf reference %q is not org/repo/file.gguf", ref)
+	}
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return "", fmt.Errorf("gguf reference %q is not org/repo/file.gguf", ref)
+		}
+	}
+	// Where the file sits: the repo, and the folder in it if any. The
+	// origin record keeps both, so the listing prints a reference that
+	// fetches the same file again.
+	from := strings.Join(parts[:len(parts)-1], "/")
+	repo := parts[0] + "/" + parts[1]
+	base := endpoint + repo + "/resolve/main/"
+	if len(parts) > 3 {
+		base += strings.Join(parts[2:len(parts)-1], "/") + "/"
+	}
+	names := []string{name}
+	if m := ggufShard.FindStringSubmatch(name); m != nil {
+		n, _ := strconv.Atoi(m[3])
+		names = names[:0]
+		for i := 1; i <= n; i++ {
+			names = append(names, fmt.Sprintf("%s-%05d-of-%s.gguf", m[1], i, m[3]))
+		}
+	}
+	var path string
+	for _, nm := range names {
+		p, err := fetch(base, dir, nm)
+		if err != nil {
+			return "", err
+		}
+		recordGGUFOrigin(p, from)
+		if nm == name {
+			path = p
+		}
+	}
+	return path, nil
+}
+
+// ggufShard matches llama.cpp's shard naming, prefix-00001-of-00003.gguf.
+var ggufShard = regexp.MustCompile(`^(.+)-(\d{5})-of-(\d{5})\.gguf$`)
+
 // recordGGUFOrigin is recordOrigin for a single cached gguf file, which
-// has no directory of its own: the repo lands in a sidecar next to it.
-func recordGGUFOrigin(path, repo string) {
-	if path == "" || !strings.Contains(repo, "/") {
+// has no directory of its own: where in which repo it came from lands in
+// a sidecar next to it.
+func recordGGUFOrigin(path, from string) {
+	if path == "" || !strings.Contains(from, "/") {
 		return
 	}
 	p := path + originSidecar
-	if b, err := os.ReadFile(p); err == nil && string(b) == repo {
+	if b, err := os.ReadFile(p); err == nil && string(b) == from {
 		return
 	}
-	os.WriteFile(p, []byte(repo), 0o644)
+	os.WriteFile(p, []byte(from), 0o644)
 }
 
 // originSidecar suffixes a cached gguf's origin marker.
 const originSidecar = ".tensai-origin"
 
-// GGUFOrigin returns the org/repo a cached gguf was downloaded from, or
-// "" when no valid record exists. The full reference the listing prints
-// — org/repo/file.gguf — downloads the same file on another machine.
+// GGUFOrigin returns where a cached gguf was downloaded from -- org/repo,
+// or org/repo/dir for a file in a folder of the repo -- or "" when no
+// valid record exists. That and the file name -- org/repo/file.gguf, as
+// the listing prints it -- download the same file on another machine.
 func GGUFOrigin(path string) string {
 	b, err := os.ReadFile(path + originSidecar)
 	if err != nil {
 		return ""
 	}
-	repo := strings.TrimSpace(string(b))
-	parts := strings.Split(repo, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" ||
-		strings.ContainsAny(repo, `\`) || strings.Contains(repo, "..") {
+	from := strings.TrimSpace(string(b))
+	parts := strings.Split(from, "/")
+	if len(parts) < 2 || strings.ContainsAny(from, `\`) {
 		return ""
 	}
-	return repo
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return ""
+		}
+	}
+	return from
 }
 
 // progressReader reports download progress on stderr, at most twice a
