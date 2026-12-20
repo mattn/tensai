@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"time"
 
 	tensai "github.com/mattn/tensai"
@@ -252,6 +253,8 @@ type dflash2 struct {
 	width adaptiveWidth
 	// How long the last speculate took after the prompt.
 	decode time.Duration
+	rounds int       // drafted in the last generate
+	es     []float64 // nucleusProb's scratch
 	// Scratch, a block's rows (or an injection's, up to x4MaxRows).
 	in, h, h2, xn, cv, q, att, gate, lists, list, out *gpu.Tensor
 	owned                                             []*gpu.Tensor
@@ -564,64 +567,182 @@ func (d *dflash2) walk(anchor int, list, gate []float32, conf []float64) []int {
 	return out
 }
 
-// speculate generates n tokens after prompt greedily, the draft
-// proposing blocks the target checks; it reports the tokens and how
-// many rounds it took.
-func (d *dflash2) speculate(prompt []int, n int) ([]int, int) {
-	gx := d.gx
-	if len(prompt) == 0 {
-		panic(errors.New("dflash2: an empty prompt"))
+// pass runs tokens through the target at pos as gx.run does, a pass of
+// at most x4MaxRows at a time, and injects their features into the
+// draft, so that the draft keeps up with everything the target is fed.
+// It reads back what want asks of the last pass.
+func (d *dflash2) pass(tokens []int, pos, want int) []float32 {
+	if len(tokens) == 0 {
+		panic(errors.New("dflash2: a pass of no tokens"))
 	}
-	gx.reset()
+	var out []float32
+	for len(tokens) > 0 {
+		n := min(x4MaxRows, len(tokens))
+		w := x4LogitsNone
+		if n == len(tokens) {
+			w = want
+		}
+		out = d.gx.run(tokens[:n], pos, w, false)
+		d.inject(pos, n)
+		tokens, pos = tokens[n:], pos+n
+	}
+	return out
+}
+
+// prefill and step are the target's, the draft fed alongside.
+func (d *dflash2) prefill(tokens []int, pos int) []float32 { return d.pass(tokens, pos, x4LogitsLast) }
+func (d *dflash2) step(token, pos int) []float32           { return d.pass([]int{token}, pos, x4LogitsLast) }
+
+// resetAll forgets the target's context and the draft's.
+func (d *dflash2) resetAll() {
+	d.gx.reset()
 	d.reset()
 	d.width.reset()
-	var last []float32
-	for off := 0; off < len(prompt); off += x4MaxRows {
-		chunk := prompt[off:min(off+x4MaxRows, len(prompt))]
-		want := x4LogitsNone
-		if off+len(chunk) == len(prompt) {
-			want = x4LogitsArgmax
-		}
-		last = gx.run(chunk, off, want, false)
-		d.inject(off, len(chunk))
-	}
-	anchor := int(last[len(last)-1])
-	out := []int{anchor}
-	pos := len(prompt)
-	rounds := 0
+}
+
+// generate decodes after a context of pos tokens whose last logits are
+// lg: it samples at temp (greedy at 0) and topP, the draft proposing
+// blocks the target verifies, until isEnd, limit tokens, the context or
+// emit says stop. Verification under sampling is the exact rule for a
+// draft that proposes one token a position: a proposal x is kept with
+// the target's probability of x, and a rejected one is replaced by a draw
+// from the target's distribution without it.
+//
+// It returns why it stopped -- stop, length or abort -- and the token
+// that ended it when that token has not been fed (an end marker, or the
+// last one emitted), -1 otherwise; the context then holds pos tokens.
+func (d *dflash2) generate(lg []float32, pos, limit int, temp, topP float64, rng *rand.Rand,
+	isEnd func(int) bool, emit func(int) bool) (finish string, pending, end int) {
+	gx := d.gx
+	nCtx := gx.nCtx
+	d.rounds = 0
 	start := time.Now()
 	defer func() { d.decode = time.Since(start) }()
-	for len(out) < n && pos+d.block <= gx.nCtx {
-		if d.width.plainFor > 0 {
-			// Drafting has been losing to plain steps: take one, its
-			// features injected so that the draft keeps up.
-			am := gx.run([]int{anchor}, pos, x4LogitsArgmax, false)
-			d.inject(pos, 1)
-			anchor = int(am[0])
-			out = append(out, anchor)
+	anchor := sample(lg, temp, topP, rng)
+	want := x4LogitsLast
+	if temp <= 0 {
+		want = x4LogitsArgmax
+	}
+	pick := func(out []float32) int {
+		if temp <= 0 {
+			return int(out[len(out)-1])
+		}
+		return sample(out, temp, topP, rng)
+	}
+	gen := 0
+	for {
+		// anchor is chosen but not yet fed, at position pos.
+		if isEnd(anchor) {
+			return "stop", anchor, pos
+		}
+		if gen >= limit || pos >= nCtx-1 {
+			return "length", -1, pos
+		}
+		if !emit(anchor) {
+			return "abort", -1, pos
+		}
+		gen++
+		if gen >= limit {
+			return "length", anchor, pos
+		}
+		if d.width.plainFor > 0 || pos+d.block > nCtx-1 {
+			// Drafting has been losing to plain steps, or the block would
+			// run past the context: take one step.
+			anchor = pick(d.pass([]int{anchor}, pos, want))
 			pos++
-			d.width.plainFor--
+			if d.width.plainFor > 0 {
+				d.width.plainFor--
+			}
 			continue
 		}
 		props := d.propose(anchor, pos)
 		props = props[:d.width.choose(d.conf)]
 		block := append([]int{anchor}, props...)
-		am := gx.run(block, pos, x4LogitsArgmax, true)
-		good := 0
-		for good < len(props) && props[good] == int(am[good]) {
-			good++
+		good, next := 0, -1
+		if temp <= 0 {
+			am := gx.run(block, pos, x4LogitsArgmax, true)
+			for good < len(props) && props[good] == int(am[good]) {
+				good++
+			}
+			next = int(am[good])
+		} else {
+			all := gx.run(block, pos, x4LogitsAll, true)
+			V := len(all) / len(block)
+			for ; good < len(props); good++ {
+				row := all[good*V : (good+1)*V]
+				x := props[good]
+				px := nucleusProb(row, x, temp, topP, &d.es)
+				if rng.Float64() < px {
+					continue
+				}
+				// Rejected: a draw from the target's distribution without
+				// x, by drawing again until it is not x where that is
+				// likely to come soon, and from the whole distribution
+				// otherwise.
+				if px < 0.5 {
+					for next = sample(row, temp, topP, rng); next == x; next = sample(row, temp, topP, rng) {
+					}
+				} else if px < 1 {
+					p := sampleDistribution(row, temp, topP)
+					p[x] = 0
+					for i := range p {
+						p[i] /= 1 - px
+					}
+					next = drawDistribution(p, rng)
+				} else {
+					next = sample(row, 0, 1, rng)
+				}
+				break
+			}
+			if next < 0 {
+				next = sample(all[good*V:(good+1)*V], temp, topP, rng)
+			}
 		}
-		gx.commit(1 + good)
-		d.inject(pos, 1+good)
 		d.width.observe(good)
 		d.width.observeRound(1 + good)
-		out = append(out, props[:good]...)
-		anchor = int(am[good])
-		out = append(out, anchor)
-		pos += 1 + good
-		rounds++
+		d.rounds++
+		// What the round keeps stops at an end marker and at the limit.
+		keep, stop := good, ""
+		for i, t := range props[:good] {
+			if isEnd(t) {
+				keep, stop = i+1, "stop"
+				break
+			}
+			if gen+i+1 >= limit {
+				keep, stop = i+1, "length"
+				break
+			}
+		}
+		gx.commit(1 + keep)
+		d.inject(pos, 1+keep)
+		pos += 1 + keep
+		for _, t := range props[:keep] {
+			if isEnd(t) {
+				return "stop", -1, pos
+			}
+			if !emit(t) {
+				return "abort", -1, pos
+			}
+			gen++
+		}
+		if stop != "" {
+			return stop, -1, pos
+		}
+		anchor = next
 	}
-	return out[:min(n, len(out))], rounds
+}
+
+// speculate generates n tokens greedily after prompt, from a fresh
+// context; it reports the tokens and how many rounds it drafted.
+func (d *dflash2) speculate(prompt []int, n int) ([]int, int) {
+	d.resetAll()
+	lg := d.prefill(prompt, 0)
+	var out []int
+	d.generate(lg, len(prompt), n, 0, 1, nil, func(int) bool { return false }, func(t int) bool {
+		out = append(out, t)
+		return true
+	})
+	return out, d.rounds
 }
 
 // adaptiveWidth picks how many of a block's proposals to verify: it

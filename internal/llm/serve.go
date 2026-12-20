@@ -752,6 +752,7 @@ type server struct {
 	engine  *Engine    // for the endpoints that score rather than generate
 	model   *qwen
 	draft   *qwen
+	df      *dflash2 // a DFlash2 draft on the GPU, which prefill and step already feed
 	specK   int
 	tok     tokenizerIface
 	system  string
@@ -1268,6 +1269,24 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			s.nCtx, s.specK, temp, topP, func(id int) bool {
 				return id == s.imEnd || id == s.eot
 			}, rng, emit)
+	} else if s.df != nil {
+		finish, _, _ = s.df.generate(logits, steps, limit, temp, topP, rng, func(id int) bool {
+			return id == s.imEnd || id == s.eot
+		}, func(next int) bool {
+			select {
+			case <-ctx.Done():
+				return false
+			default:
+			}
+			out = append(out, next)
+			if flush != nil {
+				push(decodeNext(s.tok, out), false)
+			}
+			return true
+		})
+		if s.vlog != nil {
+			fmt.Fprintf(s.vlog, "%d tokens in %d drafted rounds, %.1f tokens/s\n", len(out), s.df.rounds, float64(len(out))/s.df.decode.Seconds())
+		}
 	} else {
 		ps := newPenaltyState(pen, ids)
 		for len(out) < limit && steps < s.nCtx-1 {

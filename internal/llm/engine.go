@@ -98,8 +98,11 @@ type Options struct {
 	Requant bool   // requantize gguf weights through float32
 	NoCache bool   // skip the gguf repack cache file
 	Draft   string // data directory of a smaller draft model (speculative decoding)
-	SpecK   int    // draft tokens per speculative step
-	Think   bool   // let Qwen3-family models reason in a <think> block
+	// DFlash is a DFlash2 draft's .gguf, for a Qwen4 target decoding on
+	// the GPU: it proposes blocks the target verifies in one pass.
+	DFlash string
+	SpecK  int  // draft tokens per speculative step
+	Think  bool // let Qwen3-family models reason in a <think> block
 	// Tools names the tools the model may call, comma-separated;
 	// ToolNames lists what those can be. Empty offers none.
 	Tools  string
@@ -133,6 +136,7 @@ type Engine struct {
 	nCtx     int
 	g        *gpu.Device
 	gq       *gpuQwen
+	df       *dflash2
 	vlog     io.Writer
 	tools    []toolDef
 	prefill  func([]int, int) []float32
@@ -407,6 +411,9 @@ func Open(o Options) (*Engine, error) {
 	e.reset = model.reset
 	e.truncate = model.truncate
 
+	if o.DFlash != "" && (!o.GPU || model.x4 == nil) {
+		return nil, fmt.Errorf("a DFlash2 draft speeds up a Qwen4 model decoding on the GPU (-gpu)")
+	}
 	if o.GPU && model.x4 != nil {
 		g, err := gpu.Open(gpu.HighPerformance)
 		if err != nil {
@@ -428,6 +435,21 @@ func Open(o Options) (*Engine, error) {
 		e.reset = func() {
 			model.reset()
 			gx.reset()
+		}
+		if o.DFlash != "" {
+			d, err := newDFlash2(gx, o.DFlash)
+			if err != nil {
+				gx.free()
+				g.Close()
+				return nil, err
+			}
+			fmt.Fprintf(o.Log, "DFlash2 draft %s\n", filepath.Base(o.DFlash))
+			e.df = d
+			e.prefill, e.step = d.prefill, d.step
+			e.reset = func() {
+				model.reset()
+				d.resetAll()
+			}
 		}
 		return e, nil
 	}
@@ -622,6 +644,27 @@ func (e *Engine) sample(w io.Writer, limit int) (int, string) {
 		fmt.Fprintln(w)
 		fmt.Fprintf(e.opts.Log, "(%d tokens, %.1f tok/s, %d/%d drafts accepted)\n",
 			gen, float64(gen)/time.Since(start).Seconds(), stats.accepted, stats.proposed)
+		return gen, finish
+	}
+	if e.df != nil {
+		finish, pending, end := e.df.generate(e.logits, e.steps, limit, e.opts.Temp, e.opts.TopP, e.rng,
+			func(id int) bool { return id == e.imEnd || id == e.eot },
+			func(id int) bool {
+				fmt.Fprint(w, e.tok.DecodeNext(prev, id))
+				prev = id
+				gen++
+				e.context = append(e.context, id)
+				return true
+			})
+		e.steps = end
+		took := time.Since(start)
+		if pending >= 0 {
+			// The end marker, or the last token shown, goes into the cache
+			// as the plain loop leaves it.
+			e.feed([]int{pending})
+		}
+		fmt.Fprintln(w)
+		fmt.Fprintf(e.opts.Log, "(%d tokens, %.1f tok/s, %d drafted rounds)\n", gen, float64(gen)/took.Seconds(), e.df.rounds)
 		return gen, finish
 	}
 	finish := "length"
@@ -1233,7 +1276,7 @@ func (e *Engine) Serve(addr, apiKey string, embed *EmbedServer) error {
 		model: e.model, tok: e.tok, system: e.system, nCtx: e.nCtx,
 		temp: e.opts.Temp, topP: e.opts.TopP, penalty: e.penalty(), imEnd: e.imEnd, eot: e.eot,
 		tm: e.tm, prefill: e.prefill, step: e.step, reset: e.reset,
-		draft: e.draft, specK: e.opts.SpecK, vlog: e.vlog,
+		draft: e.draft, df: e.df, specK: e.opts.SpecK, vlog: e.vlog,
 	}
 	// An agent resends its system prompt and its tool definitions with
 	// every question; caching them is the difference between paying for

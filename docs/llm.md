@@ -119,6 +119,7 @@ The model runs on the CPU, as every qwen3_5 does.
 
 - **Batched prefill** — prompts feed through the model in blocks of eight token rows, streaming the weights once per block instead of once per token, cutting time-to-first-token by around 6x
 - **Speculative decoding** — `-draft` points at a smaller same-family model (greedy only): the draft proposes a few tokens, one batched pass of the big model verifies them, and rejections roll the caches back, so the output is exactly what the big model alone would produce
+- **DFlash2** — for a Qwen4 model on the GPU, `-draft` also takes a DFlash2 draft `.gguf` (such as a Q8_0 conversion of RadixArk's Qwen4-35B-A3B drafter). It reads the target's hidden states and proposes a block of up to eight tokens, which one pass of the target verifies; how many to verify follows how often proposals of each confidence were accepted, and when drafting stops paying (prose, mostly) the decode takes plain steps for a while. Sampling stays exact: a proposal is kept with the target's probability of it. `run`, `chat` and `serve` all use it. On a Radeon 680M, Qwen4-35B-A3B UD-IQ1_S answers a Python question at about 44 tok/s greedy and 33 at temperature 0.7, against 17 without the draft
 - **Sampling** — `-temp` above 0 samples from the nucleus: `-topp 0.9` keeps the smallest probability-sorted set of tokens holding 90% of the mass, so the long tail where repetition loops live never gets a lottery ticket
 - **Repetition penalties** — `-frequency` and `-presence` are OpenAI's: a token this completion has generated loses `-frequency` per occurrence and `-presence` once, which is what breaks a small model out of repeating a paragraph. `-repeat` is llama.cpp's: every token in the last `-repeat-last` positions, prompt included, has its logit divided by it (1.1 is mild, 1 is off). All three shape the logits before sampling, so they steer greedy decoding too. The prompt counting for `-repeat` is a known double edge: it penalizes the language of the prompt along with everything else, and a 7B answering Japanese can drift into Chinese under it where `-frequency` leaves the language alone. The API takes the same three as `frequency_penalty`, `presence_penalty` and `repetition_penalty`. None apply under `-draft`
 
@@ -164,7 +165,7 @@ Qwen/Qwen3-4B-Instruct-2507` is kept in `Qwen/Qwen3-4B-Instruct-2507` there and
 the same name from another organization never shares its files. Downloads
 from older versions sit under the name alone and are still used for the repo
 they came from. To keep a model anywhere else, fetch it there and name its
-path. `-draft` takes the same forms, minus `.gguf`.
+path. `-draft` takes the same forms, and a `.gguf` only as a DFlash2 draft.
 
 Gated repositories -- Gemma and Llama among them -- serve 401 until their
 licence is accepted and a token is sent. tensai looks for one in `HF_TOKEN`,
