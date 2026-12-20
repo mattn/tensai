@@ -14,6 +14,7 @@ h1 { font-size: 1.2rem; margin: 0 0 .5rem; } h1 small { font-weight: normal; opa
 .user { align-self: flex-end; background: color-mix(in srgb, currentColor 12%, transparent); }
 .assistant { align-self: flex-start; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); }
 .err { color: #c33; }
+.meta { align-self: flex-start; font-size: .75rem; opacity: .6; margin-top: -.25rem; font-variant-numeric: tabular-nums; }
 form { display: flex; gap: .5rem; align-items: flex-end; margin-top: .5rem; }
 textarea { flex: 1; font: inherit; padding: .5rem; min-height: 2.5rem; max-height: 10rem; resize: vertical; }
 .row { display: flex; gap: 1rem; align-items: center; margin-top: .25rem; flex-wrap: wrap;
@@ -104,7 +105,12 @@ $("form").onsubmit = async e => {
   messages.push({ role: "user", content: text });
   bubble("user").textContent = text;
   const out = bubble("assistant");
+  const meta = bubble("meta");
+  meta.className = "meta";
   scroll();
+  // Until the server reports its own timings, a live rate from the
+  // chunks seen so far: each carries about one token.
+  let first = 0, chunks = 0;
   try {
     const r = await fetch("v1/chat/completions", {
       method: "POST",
@@ -146,7 +152,19 @@ $("form").onsubmit = async e => {
         if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
         try {
           const c = JSON.parse(line.slice(6));
-          out.textContent += c.choices?.[0]?.delta?.content || "";
+          const piece = c.choices?.[0]?.delta?.content || "";
+          if (piece) {
+            const now = performance.now();
+            if (!first) first = now;
+            chunks++;
+            out.textContent += piece;
+            if (chunks > 1) meta.textContent = "~" + ((chunks - 1) / ((now - first) / 1000)).toFixed(1) + " tok/s";
+          }
+          const t = c.timings;
+          if (t) {
+            meta.textContent = t.predicted_n + " tokens, " + t.predicted_per_second.toFixed(1) + " tok/s" +
+              (t.prompt_n > 0 ? " \u00b7 prompt " + t.prompt_n + " tokens, " + t.prompt_per_second.toFixed(1) + " tok/s" : "");
+          }
           scroll();
         } catch {}
       }

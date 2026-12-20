@@ -1237,9 +1237,11 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if s.draft != nil {
 		s.draft.prefill(ids, 0)
 	}
+	prefillTook := time.Since(prefillStart)
 	s.cache.live = append(s.cache.live[:0], ids...)
 	steps := len(ids)
 	var out []int
+	var decodeTook time.Duration
 	// What the model generates is part of the context a follow-up turn
 	// replays, so it belongs in the cache alongside the prompt.
 	defer func() { s.cache.live = append(s.cache.live, out...) }()
@@ -1248,10 +1250,12 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// the reader should be able to see it went to a long prompt, a cold
 	// cache, or a long answer — not wonder whether the server hung.
 	defer func() {
-		fmt.Fprintf(os.Stderr, "%d prompt tokens (%d cached), %d generated, %s in %s\n",
-			len(ids), start, len(out), finish, time.Since(began).Round(100*time.Millisecond))
+		fmt.Fprintf(os.Stderr, "%d prompt tokens (%d cached), %d generated, %s in %s (%.1f tokens/s)\n",
+			len(ids), start, len(out), finish, time.Since(began).Round(100*time.Millisecond),
+			perSecond(len(out), decodeTook))
 	}()
 	ctx := r.Context()
+	decodeStart := time.Now()
 	if s.draft != nil {
 		emit := func(next int) bool {
 			select {
@@ -1314,8 +1318,19 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			steps++
 		}
 	}
+	decodeTook = time.Since(decodeStart)
 	if finish == "abort" {
 		return
+	}
+	// llama.cpp's timings, which its clients already know how to show:
+	// how fast the prompt went in and how fast the answer came out.
+	timings := map[string]any{
+		"prompt_n":             len(ids) - start,
+		"prompt_ms":            float64(prefillTook.Microseconds()) / 1000,
+		"prompt_per_second":    perSecond(len(ids)-start, prefillTook),
+		"predicted_n":          len(out),
+		"predicted_ms":         float64(decodeTook.Microseconds()) / 1000,
+		"predicted_per_second": perSecond(len(out), decodeTook),
 	}
 
 	content := s.tok.Decode(out)
@@ -1374,6 +1389,12 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"choices": []map[string]any{{
 				"index": 0, "delta": map[string]any{}, "finish_reason": finish,
 			}},
+			"usage": map[string]any{
+				"prompt_tokens":     len(ids),
+				"completion_tokens": len(out),
+				"total_tokens":      len(ids) + len(out),
+			},
+			"timings": timings,
 		}
 		raw, _ := json.Marshal(final)
 		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", raw)
@@ -1402,5 +1423,14 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"completion_tokens": len(out),
 			"total_tokens":      len(ids) + len(out),
 		},
+		"timings": timings,
 	})
+}
+
+// perSecond is n over d as a rate, 0 for no time at all.
+func perSecond(n int, d time.Duration) float64 {
+	if d <= 0 {
+		return 0
+	}
+	return float64(n) / d.Seconds()
 }
