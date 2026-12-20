@@ -343,18 +343,29 @@ func newDFlash2(gx *gpuX4, path string) (d *dflash2, err error) {
 	if d.selHidden.Size() != dfRank*hs {
 		panic("selector gate shape")
 	}
-	_, pr, err := f.RawTensor("selector_predecessor.weight")
-	if err != nil {
-		panic(err)
+	// The selector tables are read as BF16; a file that quantized them
+	// gets them widened back.
+	bf16 := func(n string) []byte {
+		typ, raw, err := f.RawTensor(n)
+		if err != nil {
+			panic(err)
+		}
+		if typ == "BF16" {
+			return raw
+		}
+		t, err := f.Tensor(n)
+		if err != nil {
+			panic(err)
+		}
+		out := make([]byte, 2*len(t.Data))
+		for i, v := range t.Data {
+			b := math.Float32bits(v)
+			b += 0x7fff + b>>16&1 // round to nearest, ties to even
+			binary.LittleEndian.PutUint16(out[2*i:], uint16(b>>16))
+		}
+		return out
 	}
-	_, sc, err := f.RawTensor("selector_successor.weight")
-	if err != nil {
-		panic(err)
-	}
-	if typ, _, _ := f.Info("selector_successor.weight"); typ != "BF16" {
-		panic("selector tables are " + typ)
-	}
-	d.pred, d.succ = pr, sc
+	d.pred, d.succ = bf16("selector_predecessor.weight"), bf16("selector_successor.weight")
 	nCtx := gx.nCtx
 	d.layers = make([]dfLayer, 5)
 	for i := range d.layers {
