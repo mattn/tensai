@@ -597,7 +597,7 @@ func (d *dflash2) step(token, pos int) []float32           { return d.pass([]int
 func (d *dflash2) resetAll() {
 	d.gx.reset()
 	d.reset()
-	d.width.reset()
+	d.width.reset(false)
 }
 
 // generate decodes after a context of pos tokens whose last logits are
@@ -616,6 +616,7 @@ func (d *dflash2) generate(lg []float32, pos, limit int, temp, topP float64, rng
 	gx := d.gx
 	nCtx := gx.nCtx
 	d.rounds = 0
+	d.width.reset(temp > 0)
 	start := time.Now()
 	defer func() { d.decode = time.Since(start) }()
 	anchor := sample(lg, temp, topP, rng)
@@ -759,6 +760,9 @@ type adaptiveWidth struct {
 	// steps to take before drafting again.
 	draftRate         float64
 	plainFor, backoff int
+	// What sampling adds on the host, zero for a greedy decode: a
+	// proposal's probability for each row checked, and a draw a round.
+	nucleusMs, sampleMs float64
 }
 
 // dfMaxBlock bounds the proposals a round verifies.
@@ -772,17 +776,41 @@ var dfVerifyMs = [x4MaxRows]float64{62, 66, 74, 76, 93, 97, 102, 107, 114, 121, 
 
 const dfDraftMs = 22.0
 
+// dfNucleusMs and dfSampleMs are what sampling adds on the host, measured
+// on a Ryzen 7 7735HS over Qwen4's 248320-token vocabulary: the target's
+// probability of one proposal, and one draw.
+const (
+	dfNucleusMs = 5.0
+	dfSampleMs  = 2.0
+)
+
 // roundMs is a drafted round's modeled cost when it verifies n proposals.
 func roundMs(n int) float64 { return dfDraftMs + dfVerifyMs[n] }
 
+// cost is a round's modeled cost when it verifies n proposals and checks
+// checked of their rows.
+func (w *adaptiveWidth) cost(n int, checked float64) float64 {
+	return roundMs(n) + w.nucleusMs*checked + w.sampleMs
+}
+
+// plainMs is a plain step's modeled cost.
+func (w *adaptiveWidth) plainMs() float64 { return dfVerifyMs[0] + w.sampleMs }
+
 // reset forgets the pace of the last decode; what it learned of the
-// proposals' acceptance stays.
-func (w *adaptiveWidth) reset() { w.draftRate, w.plainFor, w.backoff = 0, 0, 0 }
+// proposals' acceptance stays. sampling says whether the decode ahead
+// samples, which costs a round more.
+func (w *adaptiveWidth) reset(sampling bool) {
+	w.draftRate, w.plainFor, w.backoff = 0, 0, 0
+	w.nucleusMs, w.sampleMs = 0, 0
+	if sampling {
+		w.nucleusMs, w.sampleMs = dfNucleusMs, dfSampleMs
+	}
+}
 
 // observeRound learns a drafted round's rate, and backs off to plain
 // steps while they would be faster.
 func (w *adaptiveWidth) observeRound(tokens int) {
-	r := float64(tokens) / roundMs(len(w.sel))
+	r := float64(tokens) / w.cost(len(w.sel), float64(min(tokens, len(w.sel))))
 	if w.draftRate == 0 {
 		w.draftRate = r
 	} else {
@@ -791,7 +819,7 @@ func (w *adaptiveWidth) observeRound(tokens int) {
 	if w.rounds < 8 {
 		return
 	}
-	if w.draftRate < 0.95/dfVerifyMs[0] {
+	if w.draftRate < 0.95/w.plainMs() {
 		w.backoff = min(max(2*w.backoff, 4), 64)
 		w.plainFor = w.backoff
 	} else {
@@ -805,13 +833,15 @@ func (w *adaptiveWidth) choose(conf []float64) int {
 	count := len(conf)
 	if w.rounds >= 12 {
 		survival, expected := 1.0, 1.0
-		best := 1 / roundMs(0)
+		best := 1 / w.cost(0, 0)
 		count = 0
 		for i, p := range conf {
 			b := w.bucket(p)
+			// Rows checked: every one a rejection has not cut off yet.
+			checked := expected
 			survival *= (w.hits[b] + 6*p) / (w.seen[b] + 6)
 			expected += survival
-			if r := expected / roundMs(i+1); r > best {
+			if r := expected / w.cost(i+1, checked); r > best {
 				best, count = r, i+1
 			}
 		}
