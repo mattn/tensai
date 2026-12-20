@@ -57,7 +57,7 @@ func ggufTokenizer(g *gguf.File) (*tokenizer.Tokenizer, error) {
 		preJSON = `{"type":"Sequence","pretokenizers":[{"type":"Digits","individual_digits":true},{"type":"ByteLevel","use_regex":true}]}`
 	case "qwen2", "llama-bpe", "llama3", "smaug-bpe", "deepseek-r1-qwen":
 		preJSON = `{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}`
-	case "qwen35":
+	case "qwen35", "qwen4":
 		// Qwen2's split with the word run taking combining marks and
 		// numbers one digit at a time.
 		preJSON = `{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}`
@@ -85,7 +85,13 @@ func ggufTokenizer(g *gguf.File) (*tokenizer.Tokenizer, error) {
 			specials = append(specials, tokenizer.AddedToken{ID: id, Content: tokens[id]})
 		}
 	}
-	return tokenizer.NewBPE(vocab, merges, specials, json.RawMessage(preJSON))
+	t, err := tokenizer.NewBPE(vocab, merges, specials, json.RawMessage(preJSON))
+	if err == nil && pre == "qwen4" {
+		// Qwen4 splits like Qwen3.5 but was trained tiktoken-style: a
+		// pre-token the vocabulary holds whole is never merged up to.
+		t.SetIgnoreMerges(true)
+	}
+	return t, err
 }
 
 // ggufSPMBPETokenizer builds Gemma 4's tokenizer: SentencePiece
@@ -700,6 +706,14 @@ type embedTable struct {
 	inverse *hadamard
 }
 
+// iqTypes maps the gguf names of the i-quants quant.IQMatrix multiplies
+// as stored to their type ids.
+var iqTypes = map[string]uint32{
+	"IQ1_S": quant.IQ1S, "IQ1_M": quant.IQ1M,
+	"IQ2_XXS": quant.IQ2XXS, "IQ2_XS": quant.IQ2XS, "IQ2_S": quant.IQ2S,
+	"IQ3_XXS": quant.IQ3XXS, "IQ3_S": quant.IQ3S, "IQ4_XS": quant.IQ4XS,
+}
+
 // rowSource is a checkpoint that reads a tensor a few rows at a time:
 // a gguf, or a safetensors file or set of shards.
 type rowSource interface {
@@ -825,7 +839,7 @@ func blockShape(b *qblock, cfg config, i int) {
 	}
 	if cfg.NExpert > 0 {
 		b.topK = cfg.NExpertUsed
-		b.normTopK = arch == "qwen3moe"
+		b.normTopK = arch == "qwen3moe" || arch == "qwen4exp"
 		b.softmaxK = arch == "gpt-oss"
 		b.oaiGLU = arch == "gpt-oss"
 		b.experts = make([]expertFFN, cfg.NExpert)
@@ -853,7 +867,7 @@ func layoutName(bits int, direct bool) string {
 	return fmt.Sprintf("int%d, requantized", bits)
 }
 
-func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen, *tokenizer.Tokenizer, error) {
+func loadGGUF(path string, bits int, direct, keepIQ, cache bool, vlog io.Writer) (*qwen, *tokenizer.Tokenizer, error) {
 	defer loadGC()()
 	g, err := gguf.Open(path)
 	if err != nil {
@@ -873,11 +887,11 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 	}
 	arch, _ := g.String("general.architecture")
 	switch arch {
-	case "llama", "qwen2", "qwen3", "qwen35", "smollm3", "gemma3", "gemma4", "phi3", "qwen2moe", "qwen3moe", "gpt-oss", "k2-horizon":
+	case "llama", "qwen2", "qwen3", "qwen35", "qwen4exp", "smollm3", "gemma3", "gemma4", "phi3", "qwen2moe", "qwen3moe", "gpt-oss", "k2-horizon":
 	case "modern-bert":
 		return nil, nil, fmt.Errorf("%s is an embedding model, which turns text into vectors rather than generating it: use \"tensai embed\", or serve it for /v1/embeddings", path)
 	default:
-		return nil, nil, fmt.Errorf("unsupported architecture %q (this example speaks qwen2(+moe), qwen3(+moe), qwen35, llama, smollm3, gemma3, gemma4, phi3, gpt-oss, and k2-horizon)", arch)
+		return nil, nil, fmt.Errorf("unsupported architecture %q (this example speaks qwen2(+moe), qwen3(+moe), qwen35, qwen4exp, llama, smollm3, gemma3, gemma4, phi3, gpt-oss, and k2-horizon)", arch)
 	}
 	meta := func(key string) int64 {
 		n, _ := g.Int(arch + "." + key)
@@ -919,10 +933,15 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 			return nil, nil, err
 		}
 	}
+	if arch == "qwen4exp" {
+		if err := qwen4xConfig(g, &cfg); err != nil {
+			return nil, nil, err
+		}
+	}
 	if cfg.HiddenSize == 0 || cfg.Layers == 0 || cfg.Heads == 0 || cfg.KVHeads == 0 {
 		return nil, nil, fmt.Errorf("gguf is missing %s.* dimensions", arch)
 	}
-	if arch == "qwen2moe" || arch == "qwen3moe" || arch == "gpt-oss" {
+	if arch == "qwen2moe" || arch == "qwen3moe" || arch == "qwen4exp" || arch == "gpt-oss" {
 		cfg.NExpert = int(meta("expert_count"))
 		cfg.NExpertUsed = int(meta("expert_used_count"))
 		// Older conversions omit the expert dims; the tensors carry them.
@@ -934,6 +953,11 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 		}
 		if cfg.NExpert == 0 || cfg.NExpertUsed == 0 || cfg.MoeFF == 0 {
 			return nil, nil, fmt.Errorf("gguf is missing %s expert dimensions", arch)
+		}
+		// Qwen4's device path reads its weights from the file as stored,
+		// so -gpu leaves the host copies in their direct form as well.
+		if arch == "qwen4exp" && keepIQ {
+			direct = true
 		}
 		if bits == 0 || !direct {
 			return nil, nil, fmt.Errorf("%s needs -q8 or -q4 without -requant or -gpu (experts repack directly from the stored blocks)", arch)
@@ -969,7 +993,7 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 		if cfg.HeadDim != 0 {
 			hs = cfg.HeadDim
 		}
-		if rd != hs && arch != "qwen35" {
+		if rd != hs && arch != "qwen35" && arch != "qwen4exp" {
 			return nil, nil, fmt.Errorf("partial rotary (%d of %d dims) is not supported", rd, hs)
 		}
 		cfg.PartialRotary = float64(rd) / float64(hs)
@@ -1297,6 +1321,64 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 		}
 		return qmatT(dst)
 	}
+	// allIQ reports whether every named tensor is an i-quant IQMatrix
+	// multiplies as stored. Their types may differ: an Unsloth dynamic
+	// mix fuses q, k and v of different widths, and each keeps its own.
+	// Widening them instead would undo the point of the format — a
+	// 1.56-bit weight costs eight bits at int8 and four and a half at
+	// int4 — so they bypass the chosen width unless -requant asks.
+	allIQ := func(names ...string) bool {
+		if !keepIQ {
+			return false
+		}
+		for _, name := range names {
+			typ, shape, ok := g.Info(name)
+			if !ok || iqTypes[typ] == 0 || len(shape) != 2 || shape[1]%256 != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	// linDirectIQ keeps the tensors' blocks where the mapping holds them;
+	// only rows a llama converter permuted are copied, into RoPE order.
+	linDirectIQ := func(names []string, perms []int) *qmat {
+		_, shape0, _ := g.Info(names[0])
+		q, err := quant.NewIQMatrix(shape0[1])
+		if err != nil {
+			panic(err)
+		}
+		var src []iqRef
+		for i, name := range names {
+			typ, raw, err := g.RawTensor(name)
+			if err != nil {
+				panic(err)
+			}
+			_, shape, _ := g.Info(name)
+			out, t := shape[0], iqTypes[typ]
+			ref := iqRef{name: name}
+			if m := unpermuteMap(out, perms[i]); m != nil {
+				rb := len(raw) / out
+				moved := make([]byte, len(raw))
+				for r := 0; r < out; r++ {
+					copy(moved[m(r)*rb:(m(r)+1)*rb], raw[r*rb:(r+1)*rb])
+				}
+				raw, ref = moved, iqRef{}
+			}
+			if err := q.Append(t, out, raw); err != nil {
+				panic(fmt.Sprintf("%s: %v", name, err))
+			}
+			src = append(src, ref)
+		}
+		return qmatIQ(q, src)
+	}
+	// release lets the kernel drop a repacked tensor's pages, but not an
+	// i-quant's: an IQMatrix multiplies straight out of the mapping, and
+	// dropping its pages would only send the first token back to disk.
+	release := func(name string) {
+		if typ, _, ok := g.Info(name); ok && iqTypes[typ] == 0 {
+			g.Release(name)
+		}
+	}
 	// linDirectAuto picks the direct repack a fused weight group
 	// qualifies for — stored blocks lining up with a runtime layout —
 	// or nil when it must take the float detour.
@@ -1304,6 +1386,8 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 		switch {
 		case allTernary(names...):
 			return linDirectT(names, perms)
+		case allIQ(names...):
+			return linDirectIQ(names, perms)
 		case allQ8(names...):
 			return linDirect(names, perms)
 		case allQ4(names...):
@@ -1401,13 +1485,36 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 		in := shape0[2]
 		var outs []int
 		total := 0
+		// i-quant experts stay as stored, each tensor in its own type.
+		iq := keepIQ && in%256 == 0
 		for _, name := range names {
 			typ, shape, ok := g.Info(name)
-			if !ok || typ != typ0 || shape[2] != in {
+			iq = iq && ok && iqTypes[typ] != 0
+			if !ok || (typ != typ0 && !iq) || shape[2] != in {
 				panic(fmt.Sprintf("moe: %s disagrees with %s in type or shape", name, names[0]))
 			}
 			outs = append(outs, shape[1])
 			total += shape[1]
+		}
+		if iq {
+			q, err := quant.NewIQMatrix(in)
+			if err != nil {
+				panic(err)
+			}
+			var src []iqRef
+			for i, name := range names {
+				typ, raw, err := g.RawTensor(name)
+				if err != nil {
+					panic(err)
+				}
+				t := iqTypes[typ]
+				size := outs[i] * in / 256 * quant.IQBlockBytes(t)
+				if err := q.Append(t, outs[i], raw[e*size:(e+1)*size]); err != nil {
+					panic(fmt.Sprintf("%s expert %d: %v", name, e, err))
+				}
+				src = append(src, iqRef{name: name, off: e * size})
+			}
+			return qmatIQ(q, src)
 		}
 		rb := rowBytes(typ0, in)
 		if rb == 0 {
@@ -1487,7 +1594,24 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 	if ternary {
 		bits, direct = 0, true
 	}
-	useCache := cache && (bits != 0 || ternary)
+	// The repack cache does not hold Qwen4's hyper-connection and n-gram
+	// weights yet, so a Qwen4 load always repacks.
+	// i-quant tensors bypass the width unless -requant widens them; the
+	// layout says so, since a speed quoted beside "int4" would otherwise
+	// mislead.
+	iqStored := false
+	for _, name := range g.Names() {
+		if typ, _, _ := g.Info(name); iqTypes[typ] != 0 {
+			iqStored = true
+			break
+		}
+	}
+	useCache := cache && (bits != 0 || ternary) && arch != "qwen4exp"
+	// -gpu keeps i-quants as stored over otherwise requantized weights, a
+	// mix the requantized cache name does not tell apart from -requant.
+	if iqStored && keepIQ && !direct {
+		useCache = false
+	}
 	// Requantization's per-column scales decode materially faster than
 	// the direct Q8_0 group scales. Once a user has paid its one-time
 	// conversion cost, prefer that valid cache on ordinary -q8 runs too.
@@ -1504,13 +1628,19 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 			return m, tok, nil
 		}
 	}
+	layoutOf := func(direct bool) string {
+		if iqStored && keepIQ {
+			return layoutName(bits, direct) + " + i-quants as stored"
+		}
+		return layoutName(bits, direct)
+	}
 	cpath := cachePath(path, bits, direct)
 	if useCache {
 		if m, err := loadWeightCache(cpath, path, g, bits, direct, cfg, headSz, hspec); err == nil {
 			keep = true
 			m.bits = bits
 			fmt.Fprintln(vlog, "weights mapped from the repack cache")
-			m.layout = layoutName(bits, direct)
+			m.layout = layoutOf(direct)
 			if ternary {
 				m.layout = "ternary"
 			}
@@ -1532,7 +1662,7 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 	fmt.Fprintf(vlog, "%s into %s weights, %d layers over %d workers\n",
 		how, into, cfg.Layers, min(runtime.NumCPU(), 8))
 	repackStart := time.Now()
-	m := &qwen{cfg: cfg, headSz: headSz, layout: layoutName(bits, direct), bits: bits}
+	m := &qwen{cfg: cfg, headSz: headSz, layout: layoutOf(direct), bits: bits}
 	if ternary {
 		m.layout = "ternary"
 	}
@@ -1567,8 +1697,17 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 			}
 		}
 	}
-	m.normW = tensor("output_norm.weight").Data
 	m.blocks = make([]qblock, cfg.Layers)
+	// Qwen4 has no output norm: the last hyper-connection mixer is it.
+	var x4Block func(b *qblock, i int, p string)
+	if arch == "qwen4exp" {
+		x4Block, err = loadQwen4x(g, m, cfg, tensor, trans, linAuto, moeExpert)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		m.normW = tensor("output_norm.weight").Data
+	}
 	// Layers load concurrently, same as the safetensors path: dequantize,
 	// transpose, and requantize are CPU-bound and independent per layer.
 	var wg sync.WaitGroup
@@ -1578,7 +1717,7 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer g.Release("output.weight")
+		defer release("output.weight")
 		if _, _, ok := g.Info("output.weight"); ok {
 			if q := linDirectAuto([]string{"output.weight"}, []int{0}); q != nil {
 				rotate(q, []string{"output.weight"})
@@ -1623,6 +1762,15 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 			b := &m.blocks[i]
 			blockShape(b, cfg, i)
 			p := fmt.Sprintf("blk.%d.", i)
+			if x4Block != nil {
+				x4Block(b, i, p)
+				for _, name := range g.Names() {
+					if strings.HasPrefix(name, p) {
+						release(name)
+					}
+				}
+				return
+			}
 			b.ln1 = tensor(p + "attn_norm.weight").Data
 			if arch == "gpt-oss" {
 				// gpt-oss names its pre-FFN norm the HF way; there is no
@@ -1652,7 +1800,7 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 					b.wDown, b.qDown = linAuto([]string{p + "ffn_down.weight"}, []int{0})
 					for _, name := range g.Names() {
 						if strings.HasPrefix(name, p) {
-							g.Release(name)
+							release(name)
 						}
 					}
 					return
@@ -1735,7 +1883,7 @@ func loadGGUF(path string, bits int, direct, cache bool, vlog io.Writer) (*qwen,
 			// kernel chooses to evict.
 			for _, name := range g.Names() {
 				if strings.HasPrefix(name, p) {
-					g.Release(name)
+					release(name)
 				}
 			}
 		}(i)

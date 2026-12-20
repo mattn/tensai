@@ -25,7 +25,7 @@ w, err := f.Tensor("model.layers.0.attention.wq.weight") // *tensai.Tensor
 
 ## GGUF
 
-`encoding/gguf` は llama.cpp のコンテナを同じ遅延方式で読みます。`Open` は型付きメタデータ (`String`/`Int`/`Float`/`KV`) とテンソルディレクトリをパースし、各 `Tensor` 呼び出しがそのテンソルだけを読んで逆量子化します。対応型: F32/F16/BF16 に加え、ブロック量子化の Q8_0, Q4_0/Q4_1, Q5_0/Q5_1、K-quants の Q2_K〜Q6_K、非線形の IQ4_NL、gpt-oss の MXFP4 — llama.cpp 向けに通常公開されるチェックポイントの階段が丸ごと直接開きます。実際の llama.cpp 変換に対してブロック単位で正確なことを検証済みです。
+`encoding/gguf` は llama.cpp のコンテナを同じ遅延方式で読みます。`Open` は型付きメタデータ (`String`/`Int`/`Float`/`KV`) とテンソルディレクトリをパースし、各 `Tensor` 呼び出しがそのテンソルだけを読んで逆量子化します。対応型: F32/F16/BF16 に加え、ブロック量子化の Q8_0, Q4_0/Q4_1, Q5_0/Q5_1、K-quants の Q2_K〜Q6_K、コードブック方式の i-quants (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS — Unsloth の UD-IQ 動的量子化もこれらの組み合わせ)、gpt-oss の MXFP4 — llama.cpp 向けに通常公開されるチェックポイントの階段が丸ごと直接開きます。実際の llama.cpp 変換に対してブロック単位で正確なことを検証済みです。
 
 `Names`, `Info`, `Metadata` はロードせずにチェックポイントを調べられます。次元は他のリーダーと同じく行優先で返ります。
 

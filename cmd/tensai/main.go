@@ -68,7 +68,7 @@ func modelFlags(fs *flag.FlagSet) (*llm.Options, func()) {
 	fs.BoolVar(&o.Verbose, "verbose", false, "same as -v")
 	fs.BoolVar(&o.Requant, "requant", false, "requantize gguf weights through float32 instead of repacking their stored blocks")
 	fs.BoolVar(&o.NoCache, "nocache", false, "neither write nor reuse the repack cache file the first .gguf load leaves next to the model")
-	draft := fs.String("draft", "", "a smaller same-family model for speculative decoding, named the way -model is")
+	draft := fs.String("draft", "", "a smaller same-family model for speculative decoding, named the way -model is; or, for a Qwen4 model with -gpu, a DFlash2 draft .gguf")
 	fs.IntVar(&o.SpecK, "spec", 3, "draft tokens proposed per speculative step")
 	fs.StringVar(&o.Tools, "tool", "", "tools the model may call, comma-separated: "+strings.Join(llm.ToolNames(), ", "))
 	fs.BoolVar(&o.Think, "think", false, "let Qwen3 models reason in a <think> block before answering")
@@ -99,11 +99,16 @@ func modelFlags(fs *flag.FlagSet) (*llm.Options, func()) {
 		}
 		if *draft != "" {
 			d := &llm.Options{}
-			if err := resolveModel(d, *draft); err != nil || d.GGUF != "" {
-				fmt.Fprintf(os.Stderr, "-draft wants a model directory or a cached name, not %q\n", *draft)
+			if err := resolveModel(d, *draft); err != nil {
+				fmt.Fprintf(os.Stderr, "-draft wants a model directory, a cached name or a DFlash2 .gguf, not %q\n", *draft)
 				os.Exit(2)
 			}
-			o.Draft = d.Data
+			if d.GGUF != "" {
+				// A single .gguf draft is a DFlash2 one; the engine checks.
+				o.DFlash = d.GGUF
+			} else {
+				o.Draft = d.Data
+			}
 		}
 	}
 	return o, finish

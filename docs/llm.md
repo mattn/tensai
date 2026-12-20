@@ -74,6 +74,11 @@ The first `.gguf` load also writes the repacked weights to a cache file next to 
 
 On a 15GB machine the ladder looks like: a 0.5B at ~40 tok/s with `-q8`, a 1.5B Q4_K_M at ~25 tok/s with `-q4` (tiled integer kernels, native Windows), and Qwen2.5-**7B**-Instruct — 15GB of BF16 shards, int4-quantized on the fly during a two-minute load into ~6GB resident — answering correctly at 3.5 tok/s.
 
+### i-quant weights
+
+llama.cpp's i-quants — IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS, the blocks imatrix mixes and Unsloth's dynamic `UD-IQ*` files are made of — are not widened at all: the decode kernels multiply the blocks straight out of the memory-mapped file, 32 weights at a time decoded to int8 against 8-bit activations (one scale per 256), so a 1.56-bit weight stays 1.56 bits in memory. Each projection keeps its own type, which a dynamic mix needs: it stores q, k and v at different widths. The width only governs the file's other tensors, and an i-quant file picks int4 for them unless told otherwise; the repack cache records where the blocks sit in the `.gguf` instead of copying them. On a 0.6B UD-IQ1_S that is 313MB resident against 675MB when widened to int8.
+
+The price is speed: an i-quant weight costs more arithmetic to decode than an int4 one, so on the CPU these kernels are compute-bound where int4 is bandwidth-bound, and a model that fits at int4 decodes faster there (about 20 tok/s against 49 at int8 for that 0.6B). They are for the model that would not fit otherwise. `-requant` widens the blocks through float32 the old way. With `-gpu`, Qwen4's hyper-connection models run whole on the device, the i-quant experts decoded there by their own kernels; other models are still widened for the GPU.
 ### Ternary weights
 
 PrismML's Bonsai checkpoints (`Ternary-Bonsai-2-27B`, a Qwen3.8-27B) keep
@@ -114,6 +119,7 @@ The model runs on the CPU, as every qwen3_5 does.
 
 - **Batched prefill** — prompts feed through the model in blocks of eight token rows, streaming the weights once per block instead of once per token, cutting time-to-first-token by around 6x
 - **Speculative decoding** — `-draft` points at a smaller same-family model (greedy only): the draft proposes a few tokens, one batched pass of the big model verifies them, and rejections roll the caches back, so the output is exactly what the big model alone would produce
+- **DFlash2** — for a Qwen4 model on the GPU, `-draft` also takes a DFlash2 draft `.gguf` (such as a Q8_0 conversion of RadixArk's Qwen4-35B-A3B drafter). It reads the target's hidden states and proposes a block of up to eight tokens, which one pass of the target verifies; how many to verify follows how often proposals of each confidence were accepted, and when drafting stops paying (prose, mostly) the decode takes plain steps for a while. Sampling stays exact: a proposal is kept with the target's probability of it. `run`, `chat` and `serve` all use it. On a Radeon 680M, Qwen4-35B-A3B UD-IQ1_S answers a Python question at about 44 tok/s greedy and 33 at temperature 0.7, against 17 without the draft
 - **Sampling** — `-temp` above 0 samples from the nucleus: `-topp 0.9` keeps the smallest probability-sorted set of tokens holding 90% of the mass, so the long tail where repetition loops live never gets a lottery ticket
 - **Repetition penalties** — `-frequency` and `-presence` are OpenAI's: a token this completion has generated loses `-frequency` per occurrence and `-presence` once, which is what breaks a small model out of repeating a paragraph. `-repeat` is llama.cpp's: every token in the last `-repeat-last` positions, prompt included, has its logit divided by it (1.1 is mild, 1 is off). All three shape the logits before sampling, so they steer greedy decoding too. The prompt counting for `-repeat` is a known double edge: it penalizes the language of the prompt along with everything else, and a 7B answering Japanese can drift into Chinese under it where `-frequency` leaves the language alone. The API takes the same three as `frequency_penalty`, `presence_penalty` and `repetition_penalty`. None apply under `-draft`
 
@@ -159,7 +165,7 @@ Qwen/Qwen3-4B-Instruct-2507` is kept in `Qwen/Qwen3-4B-Instruct-2507` there and
 the same name from another organization never shares its files. Downloads
 from older versions sit under the name alone and are still used for the repo
 they came from. To keep a model anywhere else, fetch it there and name its
-path. `-draft` takes the same forms, minus `.gguf`.
+path. `-draft` takes the same forms, and a `.gguf` only as a DFlash2 draft.
 
 Gated repositories -- Gemma and Llama among them -- serve 401 until their
 licence is accepted and a token is sent. tensai looks for one in `HF_TOKEN`,

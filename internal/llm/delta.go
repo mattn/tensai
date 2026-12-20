@@ -27,19 +27,22 @@ type deltaWeights struct {
 	// head 0. A gguf converter tiles them instead, value head h taking
 	// key head h % kHeads, so a broadcast over the key heads is a plain
 	// repeat. The weights come as they are; only the lookup differs.
-	tiled    bool
-	kDim     int // per-head key/query width
-	vDim     int // per-head value width
-	convK    int
-	convDim  int       // kDim*heads*2 + vDim*heads, the width the conv spans
-	conv     []float32 // [convDim, convK], one causal filter per channel
-	aLog     []float32 // [heads]
-	dtBias   []float32 // [heads]
-	norm     []float32 // [vDim], the gated RMSNorm weight
-	wQKV     *tensai.Matrix
-	qQKV     *qmat
-	wZ, wOut *tensai.Matrix
-	qZ, qOut *qmat
+	tiled bool
+	// sigmoidGate gates the normalized output with sigmoid(z) where
+	// Qwen3.5 uses silu(z): the one numerical change Qwen4 made to it.
+	sigmoidGate bool
+	kDim        int // per-head key/query width
+	vDim        int // per-head value width
+	convK       int
+	convDim     int       // kDim*heads*2 + vDim*heads, the width the conv spans
+	conv        []float32 // [convDim, convK], one causal filter per channel
+	aLog        []float32 // [heads]
+	dtBias      []float32 // [heads]
+	norm        []float32 // [vDim], the gated RMSNorm weight
+	wQKV        *tensai.Matrix
+	qQKV        *qmat
+	wZ, wOut    *tensai.Matrix
+	qZ, qOut    *qmat
 	// a and b are [hidden, heads], small enough to leave in float32.
 	wA, wB *tensai.Matrix
 	// wQZ fuses qkv with z and wAB a with b: both pairs read the same
@@ -311,6 +314,12 @@ func (d *deltaWeights) head(st *deltaState, scratch *deltaScratch, res, out, z, 
 		}
 		inv := float32(1 / math.Sqrt(float64(ss)/float64(vd)+1e-6))
 		zg := z[hi*vd : (hi+1)*vd]
+		if d.sigmoidGate {
+			for j := range o {
+				o[j] = d.norm[j] * (o[j] * inv) * sigmoid(zg[j])
+			}
+			return
+		}
 		for j := range o {
 			o[j] = d.norm[j] * (o[j] * inv) * silu(zg[j])
 		}

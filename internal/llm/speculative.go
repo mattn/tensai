@@ -204,3 +204,67 @@ func generateSpeculative(target, draft *qwen, logits []float32, steps, limit, nC
 	}
 	return logits, steps, "length", stats
 }
+
+// nucleusProb is the probability sampleDistribution gives token x, without
+// building the distribution: one pass for the softmax mass and the mass
+// above x, and the nucleus' own mass only when top-p cuts the tail and x
+// is inside it. es is scratch for the scaled exponentials.
+func nucleusProb(logits []float32, x int, temp, topP float64, es *[]float64) float64 {
+	maxl := logits[0]
+	for _, v := range logits[1:] {
+		if v > maxl {
+			maxl = v
+		}
+	}
+	if cap(*es) < len(logits) {
+		*es = make([]float64, len(logits))
+	}
+	e := (*es)[:len(logits)]
+	lx := logits[x]
+	var sum, above float64
+	for i, v := range logits {
+		e[i] = math.Exp(float64(v-maxl) / temp)
+		sum += e[i]
+		if v > lx {
+			above += e[i]
+		}
+	}
+	if topP >= 1 {
+		return e[x] / sum
+	}
+	target := topP * sum
+	if above >= target {
+		return 0 // past the nucleus
+	}
+	// The nucleus is the most probable tokens until the mass reaches the
+	// target, as sampleDistribution cuts it: bucket the mass by exponent,
+	// take whole buckets below the crossing, and sort only that one.
+	const nb = 1100
+	var bsum [nb]float64
+	bucket := func(p float64) int {
+		b := -math.Ilogb(p / sum)
+		return min(max(b, 0), nb-1)
+	}
+	for _, p := range e {
+		if p > 0 {
+			bsum[bucket(p)] += p
+		}
+	}
+	var mass float64
+	cut := 0
+	for cut < nb-1 && mass+bsum[cut] < target {
+		mass += bsum[cut]
+		cut++
+	}
+	var edge []float64
+	for _, p := range e {
+		if p > 0 && bucket(p) == cut {
+			edge = append(edge, p)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.Float64Slice(edge)))
+	for i := 0; i < len(edge) && (mass == 0 || mass < target); i++ {
+		mass += edge[i]
+	}
+	return e[x] / mass
+}

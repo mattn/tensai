@@ -14,6 +14,8 @@ func TestPickBits(t *testing.T) {
 		{"Q4_0", 1e9, 64 * gb, 4},
 		{"MXFP4", 20e9, 64 * gb, 4},
 		{"PTQ1_0", 27e9, 15 * gb, 8}, // ternary ignores the width
+		{"IQ1_S", 0.6e9, 64 * gb, 4}, // i-quants stay as stored; the rest is int4
+		{"IQ3_XXS", 35e9, 64 * gb, 4},
 		{"Q8_0", 1e9, 15 * gb, 8},
 		{"Q8_0", 7e9, 15 * gb, 8},  // 8.75GB + 0.5GB fits 15GB
 		{"Q8_0", 13e9, 15 * gb, 4}, // 16.8GB does not

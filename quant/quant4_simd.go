@@ -36,11 +36,21 @@ func q4matvecColsNarrow(out []tensai.Float, xu []uint8, xq []uint32, sx tensai.F
 	quads := len(xq)
 	groups := len(gsum)
 	vecEnd := lo + ((hi - lo) &^ 31)
+	var sxa [8]tensai.Float
+	for i := range sxa {
+		sxa[i] = sx
+	}
 	if vecEnd > lo {
 		mask := archsimd.BroadcastUint16x16(0x0F0F)
 		mMin := archsimd.BroadcastUint32x8(0xFFFF0000)
 		even := archsimd.BroadcastUint16x16(0x0200).AsInt8x32()
 		odd := archsimd.BroadcastUint16x16(0x0301).AsInt8x32()
+		// sx goes to memory before the loops and comes back as a vector
+		// after them. Kept as a scalar float it stays live across them, and
+		// the register allocator reloads it with a legacy SSE MOVSS on every
+		// pass of the inner loop -- even when broadcast up front, since it
+		// rematerializes the broadcast -- which stalled the asymmetric
+		// (Q4_K) path to a tenth of its speed.
 		clear(out[lo:vecEnd])
 		// Tiles outermost: the nibble walk and the tile-major table walk
 		// both advance strictly sequentially per worker.
@@ -55,7 +65,10 @@ func q4matvecColsNarrow(out []tensai.Float, xu []uint8, xq []uint32, sx tensai.F
 				for g := 0; g < groups; g++ {
 					ib := g * group / 4
 					ie := min(ib+group/4, quads)
-					gsf := archsimd.BroadcastFloat32x8(tensai.Float(gsum[g]))
+					// Converted in-vector: a scalar int-to-float here is a
+					// legacy SSE instruction between AVX ones, and the
+					// transition stalled this loop to a tenth of its speed.
+					gsf := archsimd.BroadcastInt32x8(gsum[g]).ConvertToFloat32()
 					var a0, a1, a2, a3 archsimd.Int16x16
 					weights := tile[ib*2*q4Tile : ie*2*q4Tile]
 					for i4, x := range xq[ib:ie] {
@@ -114,14 +127,14 @@ func q4matvecColsNarrow(out []tensai.Float, xu []uint8, xq []uint32, sx tensai.F
 				}
 			}
 		}
-		sxv := archsimd.BroadcastFloat32x8(sx)
+		sxv := simd.LoadF32x8(sxa[:])
 		for j := lo; j < vecEnd; j += 8 {
 			simd.StoreF32x8(simd.LoadF32x8(out[j:]).Mul(sxv), out[j:])
 		}
 	}
 	archsimd.ClearAVXUpperBits()
 	if vecEnd < hi {
-		q4matvecColsGeneric(out, xu, sx, gsum, qw, scale, sm, group, cols, vecEnd, hi)
+		q4matvecColsGeneric(out, xu, sxa[0], gsum, qw, scale, sm, group, cols, vecEnd, hi)
 	}
 }
 

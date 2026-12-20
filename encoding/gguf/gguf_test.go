@@ -3,7 +3,10 @@ package gguf
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -291,17 +294,17 @@ func TestBadInput(t *testing.T) {
 	w.str("kq")
 	w.u32(1)
 	w.u64(256)
-	w.u32(16) // IQ2_XXS: real but not decoded here
+	w.u32(34) // TQ1_0: real but not decoded here
 	w.u64(0)
 	f, err := NewFile(bytes.NewReader(w.buf.Bytes()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if typ, _, _ := f.Info("kq"); typ != "type16" {
+	if typ, _, _ := f.Info("kq"); typ != "type34" {
 		t.Fatalf("info: %q", typ)
 	}
 	if _, err := f.Tensor("kq"); err == nil {
-		t.Fatal("expected error for IQ2_XXS")
+		t.Fatal("expected error for TQ1_0")
 	}
 }
 
@@ -387,5 +390,128 @@ func TestDecodeTernary(t *testing.T) {
 	}
 	if got != w {
 		t.Fatalf("PQ2_0 decoded %v", got)
+	}
+}
+
+// The IQ1 decoders against hand-packed blocks: indices split across the
+// low byte and the high bits, the odd sub-scales, the delta signs, and
+// IQ1_M's super-scale assembled from the scale words' top nibbles.
+func TestDecodeIQ1(t *testing.T) {
+	check := func(name string, got, want []float32) {
+		t.Helper()
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s[%d] = %v, want %v", name, i, got[i], want[i])
+			}
+		}
+	}
+	fill := func(dst []float32, v float32) {
+		for i := range dst {
+			dst[i] = v
+		}
+	}
+
+	// IQ1_S, d = 0.5.
+	blk := make([]byte, 50)
+	binary.LittleEndian.PutUint16(blk, 0x3800)
+	// Sub-block 0: sub-scale 2 (dl = 2.5), delta +, groups 2 and 3 take
+	// high bits 7.
+	binary.LittleEndian.PutUint16(blk[34:], 2<<12|7<<6|7<<9)
+	blk[2], blk[3], blk[4], blk[5] = 0x00, 0x01, 0xff, 0xfe
+	// Sub-block 1: sub-scale 0 (dl = 0.5), delta -.
+	binary.LittleEndian.PutUint16(blk[36:], 0x8000)
+	want := make([]float32, 256)
+	fill(want[0:8], -2.1875)  // entry 0: all -1
+	fill(want[8:16], -2.1875) // entry 1: +1 then -1s
+	want[8] = 2.8125
+	fill(want[16:24], 2.8125) // entry 2047: all +1
+	fill(want[24:32], 2.8125) // entry 2046: -1 then +1s
+	want[24] = -2.1875
+	fill(want[32:64], -0.5625)
+	fill(want[64:], -0.4375)
+	got := make([]float32, 256)
+	if err := dequantBlocks(typeIQ1_S, "s", got, blk, 256); err != nil {
+		t.Fatal(err)
+	}
+	check("IQ1_S", got, want)
+
+	// IQ1_M, d = 1.0 (0x3C00) spread over the scale words' top nibbles.
+	blk = make([]byte, 56)
+	binary.LittleEndian.PutUint16(blk[48:], 1|2<<3) // block 0: dl1 = 3, dl2 = 5
+	binary.LittleEndian.PutUint16(blk[52:], 0xC000)
+	binary.LittleEndian.PutUint16(blk[54:], 0x3000)
+	blk[32] = 0x07 | 0x80 // group 0 high bits 7; group 1 delta -
+	blk[0], blk[1], blk[2], blk[3] = 0xff, 0x00, 0x01, 0x00
+	want = make([]float32, 256)
+	fill(want[0:8], 3.375)
+	fill(want[8:16], -3.375)
+	fill(want[16:24], -4.375)
+	want[16] = 5.625
+	fill(want[24:32], -4.375)
+	fill(want[32:], -0.875)
+	if err := dequantBlocks(typeIQ1_M, "m", got, blk, 256); err != nil {
+		t.Fatal(err)
+	}
+	check("IQ1_M", got, want)
+}
+
+// shardFile builds one shard of a split checkpoint holding a single F32
+// vector named name.
+func shardFile(no, count uint16, name string, vals []float32) []byte {
+	var w writer
+	w.u32(0x46554747)
+	w.u32(3)
+	w.u64(1) // tensors
+	w.u64(2) // metadata keys
+	w.str("split.no")
+	w.u32(2) // u16
+	binary.Write(&w.buf, binary.LittleEndian, no)
+	w.str("split.count")
+	w.u32(2)
+	binary.Write(&w.buf, binary.LittleEndian, count)
+	w.str(name)
+	w.u32(1)
+	w.u64(uint64(len(vals)))
+	w.u32(0) // F32
+	w.u64(0)
+	for w.buf.Len()%32 != 0 {
+		w.buf.WriteByte(0)
+	}
+	for _, v := range vals {
+		w.f32(v)
+	}
+	return w.buf.Bytes()
+}
+
+// A split checkpoint opens from its first shard and serves every
+// shard's tensors as one file.
+func TestOpenSplit(t *testing.T) {
+	dir := t.TempDir()
+	for i, s := range [][]byte{
+		shardFile(0, 2, "a", []float32{1, 2}),
+		shardFile(1, 2, "b", []float32{3, 4, 5}),
+	} {
+		name := filepath.Join(dir, fmt.Sprintf("m-%05d-of-00002.gguf", i+1))
+		if err := os.WriteFile(name, s, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := Open(filepath.Join(dir, "m-00001-of-00002.gguf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if got := f.Names(); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("names %v", got)
+	}
+	b, err := f.Tensor("b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Data[0] != 3 || b.Data[2] != 5 {
+		t.Errorf("b read %v", b.Data)
+	}
+	if _, err := Open(filepath.Join(dir, "m-00002-of-00002.gguf")); err == nil {
+		t.Error("opening the second shard on its own was accepted")
 	}
 }

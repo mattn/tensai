@@ -140,6 +140,19 @@ type qmat struct {
 	q8g  *quant.Q8GMatrix     // retained for the repack cache
 	mx   *quant.MXFP4Matrix   // likewise
 	t    *quant.TernaryMatrix // likewise
+	iq   *quant.IQMatrix      // i-quant blocks as the gguf stores them
+	// iqSrc says where each of iq's parts lives in the gguf, so the
+	// repack cache records a reference instead of a second copy of the
+	// weights; a part with no name was copied (rows reordered) and is
+	// cached as bytes.
+	iqSrc []iqRef
+}
+
+// iqRef locates an IQMatrix part inside the gguf: the tensor and the
+// byte offset of the part's first block within it.
+type iqRef struct {
+	name string
+	off  int
 }
 
 func qmatQ8(q *quant.QMatrix) *qmat {
@@ -162,6 +175,10 @@ func qmatT(q *quant.TernaryMatrix) *qmat {
 	return &qmat{cols: q.Cols, f: q.MatVec, mm: q.MatMul, t: q}
 }
 
+func qmatIQ(q *quant.IQMatrix, src []iqRef) *qmat {
+	return &qmat{cols: q.Cols, f: q.MatVec, mm: q.MatMul, iq: q, iqSrc: src}
+}
+
 // rows is the input width of the weight.
 func (q *qmat) rows() int {
 	switch {
@@ -175,6 +192,8 @@ func (q *qmat) rows() int {
 		return q.mx.Rows
 	case q.t != nil:
 		return q.t.Rows
+	case q.iq != nil:
+		return q.iq.Rows
 	}
 	return 0
 }
@@ -294,6 +313,9 @@ type qwen struct {
 	// soft holds input embeddings made outside the model (Qwen2-Audio's
 	// audio), fed at positions whose token id is Vocab plus a row.
 	soft *tensai.Matrix
+	// x4 holds what a Qwen4 model adds to the blocks (hyper-connections
+	// and the n-gram embedding); nil for every other family.
+	x4 *qwen4x
 }
 
 // embedRow copies token's embedding into dst.
@@ -958,6 +980,7 @@ func (b *qblock) route(logits []float32) []moePick {
 }
 
 func (m *qwen) moeFFN(b *qblock, a []float32) []float32 {
+
 	picks := b.route(mv(a, b.router, nil, b.routerBias))
 	out := make([]float32, m.cfg.HiddenSize)
 	moeFF := m.cfg.MoeFF
@@ -1284,51 +1307,73 @@ func (m *qwen) rotaryDim(b *qblock) int {
 // leaves the rest as it is, which qwen3_5 uses to spend a 256-wide head
 // on content while rotating 64 of it for position.
 func (m *qwen) rope(h []float32, pos int, b *qblock) {
-	if n := m.rotaryDim(b); n < len(h) {
-		if n < 2 {
+	m.ropeHeads(h, 1, len(h), pos, b)
+}
+
+// ropeHeads rotates n consecutive heads of width headSz. The angles
+// depend on the position and the layer, not the head, so they are worked
+// out once for all of them.
+func (m *qwen) ropeHeads(x []float32, n, headSz, pos int, b *qblock) {
+	rot := headSz
+	if r := m.rotaryDim(b); r < headSz {
+		if r < 2 {
 			return
 		}
-		h = h[:n]
+		rot = r
 	}
+	cs := m.ropeTable(rot, pos, b)
+	half := rot / 2
+	for hd := 0; hd < n; hd++ {
+		h := x[hd*headSz : hd*headSz+rot]
+		for i := 0; i < half; i++ {
+			cv, sv := cs[2*i], cs[2*i+1]
+			a, b := float64(h[i]), float64(h[i+half])
+			h[i] = float32(a*cv - b*sv)
+			h[i+half] = float32(b*cv + a*sv)
+		}
+	}
+}
+
+// ropeTable is the cosine and sine of every rotated pair at pos, in
+// pairs, YaRN folded in: what ropeHeads turns each head by, and what the
+// GPU path hands its kernels.
+func (m *qwen) ropeTable(rot, pos int, b *qblock) []float64 {
 	theta := b.ropeTheta
 	if theta == 0 {
 		theta = m.cfg.RopeTheta
 	}
 	freqs := b.ropeFreq
-	half := len(h) / 2
-	yarn := m.cfg.YarnFactor > 1 && !b.noYarn
-	var low, high, mscale float64
-	if yarn {
+	half := rot / 2
+	cs := make([]float64, 2*half)
+	if m.cfg.YarnFactor > 1 && !b.noYarn {
 		// ggml's YaRN: dimensions below `low` keep their train-time
 		// frequencies (extrapolation), above `high` divide by the factor
 		// (interpolation), with a linear ramp between; the magnitudes
 		// scale by 1 + 0.1*ln(factor).
-		corr := func(rot float64) float64 {
-			return float64(len(h)) * math.Log(float64(m.cfg.YarnOrigCtx)/(rot*2*math.Pi)) / (2 * math.Log(theta))
+		corr := func(r float64) float64 {
+			return float64(rot) * math.Log(float64(m.cfg.YarnOrigCtx)/(r*2*math.Pi)) / (2 * math.Log(theta))
 		}
-		low, high = corr(m.cfg.YarnBetaFast), corr(m.cfg.YarnBetaSlow)
+		low, high := corr(m.cfg.YarnBetaFast), corr(m.cfg.YarnBetaSlow)
 		if !m.cfg.YarnExact {
 			low = math.Max(0, math.Floor(low))
-			high = math.Min(float64(len(h)-1), math.Ceil(high))
+			high = math.Min(float64(rot-1), math.Ceil(high))
 		}
-		mscale = 1 + 0.1*math.Log(m.cfg.YarnFactor)
-	}
-	for i := 0; i < half; i++ {
-		freq := freqs[i]
-		angle := float64(pos) * freq
-		scale := 1.0
-		if yarn {
+		mscale := 1 + 0.1*math.Log(m.cfg.YarnFactor)
+		for i := 0; i < half; i++ {
+			angle := float64(pos) * freqs[i]
 			ramp := (float64(i) - low) / math.Max(0.001, high-low)
 			ramp = 1 - math.Min(1, math.Max(0, ramp))
 			angle = angle/m.cfg.YarnFactor*(1-ramp) + angle*ramp
-			scale = mscale
+			sv, cv := math.Sincos(angle)
+			cs[2*i], cs[2*i+1] = cv*mscale, sv*mscale
 		}
-		sv, cv := math.Sincos(angle)
-		sv, cv = sv*scale, cv*scale
-		a, b := float64(h[i]), float64(h[i+half])
-		h[i] = float32(a*cv - b*sv)
-		h[i+half] = float32(b*cv + a*sv)
+	} else {
+		for i := 0; i < half; i++ {
+			sv, cv := math.Sincos(float64(pos) * freqs[i])
+			cs[2*i], cs[2*i+1] = cv, sv
+		}
 	}
+	return cs
 }
 
 // prefill feeds a batch of tokens starting at startPos, extending the KV
@@ -1344,6 +1389,13 @@ func (m *qwen) prefill(tokens []int, startPos int) []float32 {
 	if len(tokens) == 0 {
 		panic("tensai: prefill of no tokens; the caller must keep one to produce logits from")
 	}
+	if m.x4 != nil {
+		// Qwen4 has no batched path yet: its tokens run one at a time.
+		for i, tk := range tokens[:len(tokens)-1] {
+			m.stepX4(tk, startPos+i, false)
+		}
+		return m.stepX4(tokens[len(tokens)-1], startPos+len(tokens)-1, true)
+	}
 	x := m.forwardBatch(tokens, startPos)
 	hs := m.cfg.HiddenSize
 	last := x.Data[(len(tokens)-1)*hs : len(tokens)*hs]
@@ -1356,6 +1408,13 @@ func (m *qwen) prefill(tokens []int, startPos int) []float32 {
 // row t holds the next-token logits after tokens[0..t]. Speculative
 // decoding uses it to score a draft's proposals in one batched pass.
 func (m *qwen) prefillLogits(tokens []int, startPos int) *tensai.Matrix {
+	if m.x4 != nil {
+		logits := tensai.NewMatrix(len(tokens), m.cfg.Vocab)
+		for i, tk := range tokens {
+			copy(logits.Data[i*m.cfg.Vocab:], m.stepX4(tk, startPos+i, true))
+		}
+		return logits
+	}
 	x := m.forwardBatch(tokens, startPos)
 	hs := m.cfg.HiddenSize
 	a := tensai.NewMatrix(x.Rows, hs)
@@ -1480,9 +1539,7 @@ func (m *qwen) forwardBatch(tokens []int, startPos int) *tensai.Matrix {
 				}
 				m.qkNorm(qr, b.qNorm, headSz)
 				if !b.noPE {
-					for h := 0; h < cfg.Heads; h++ {
-						m.rope(qr[h*headSz:(h+1)*headSz], pos, b)
-					}
+					m.ropeHeads(qr, cfg.Heads, headSz, pos, b)
 				}
 				if b.kvShared {
 					continue
@@ -1500,9 +1557,7 @@ func (m *qwen) forwardBatch(tokens []int, startPos int) *tensai.Matrix {
 					m.vRMSNorm(vr, headSz)
 				}
 				if !b.noPE {
-					for h := 0; h < kvHeads; h++ {
-						m.rope(kr[h*headSz:(h+1)*headSz], pos, b)
-					}
+					m.ropeHeads(kr, kvHeads, headSz, pos, b)
 				}
 				kt := kb[t*kvDim : (t+1)*kvDim : (t+1)*kvDim]
 				vt := vb[t*kvDim : (t+1)*kvDim : (t+1)*kvDim]
@@ -1653,6 +1708,9 @@ func (m *qwen) forwardBatch(tokens []int, startPos int) *tensai.Matrix {
 
 // step feeds one token at position pos and returns the next-token logits.
 func (m *qwen) step(token, pos int) []float32 {
+	if m.x4 != nil {
+		return m.stepX4(token, pos, true)
+	}
 	cfg := m.cfg
 	hs := cfg.HiddenSize
 
@@ -1746,9 +1804,7 @@ func (m *qwen) step(token, pos int) []float32 {
 		}
 		m.qkNorm(q, b.qNorm, headSz)
 		if !b.noPE {
-			for h := 0; h < cfg.Heads; h++ {
-				m.rope(q[h*headSz:(h+1)*headSz], pos, b)
-			}
+			m.ropeHeads(q, cfg.Heads, headSz, pos, b)
 		}
 		if b.kvShared {
 			m.kvCache(b)
@@ -1767,9 +1823,7 @@ func (m *qwen) step(token, pos int) []float32 {
 				m.vRMSNorm(v, headSz)
 			}
 			if !b.noPE {
-				for h := 0; h < kvHeads; h++ {
-					m.rope(k[h*headSz:(h+1)*headSz], pos, b)
-				}
+				m.ropeHeads(k, kvHeads, headSz, pos, b)
 			}
 			// Copy k and v out of the fused row so the cache does not
 			// retain the whole qkv buffer per position.
