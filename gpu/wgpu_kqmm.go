@@ -122,6 +122,20 @@ fn kdot4(a: vec4<u32>, b: vec4<u32>) -> i32 {
     return dot4I8Packed(a.x, b.x) + dot4I8Packed(a.y, b.y) + dot4I8Packed(a.z, b.z) + dot4I8Packed(a.w, b.w);
 }
 
+// ksum is the sum of the four int8 in w. dot4I8Packed(0x01010101u, w)
+// is the same sum, but on dzn, the Vulkan driver under WSL, it comes out
+// wrong while the products with weight words come out right; the sums
+// carry the K-quants' mins and IQ1's deltas into every output, so the
+// error lands on every column of a row.
+fn ksum(w: u32) -> i32 {
+    let v = bitcast<i32>(w);
+    return ((v << 24u) >> 24u) + ((v << 16u) >> 24u) + ((v << 8u) >> 24u) + (v >> 24u);
+}
+
+fn ksum4(w: vec4<u32>) -> i32 {
+    return ksum(w.x) + ksum(w.y) + ksum(w.z) + ksum(w.w);
+}
+
 // ISub is one 32-weight sub-block of an i-quant as int8: its four
 // eight-weight groups' values packed in w0 (groups 0, 1) and w1 (2, 3),
 // two words a group, each group's scale in sc and, for IQ1, the scale
@@ -313,7 +327,6 @@ func kqmmMain(mr, ko int) string {
 	p("    let bvw = iqp.bwords / 4u;")
 	p("    let rv = iqp.nb * bvw;")
 	p("    let T = iqp.nb * 4u;")
-	p("    let ones = vec4<u32>(0x01010101u);")
 	for r := 0; r < mr; r++ {
 		p("    let x%d = min(r0 + %du, iqp.m - 1u);", r, r)
 		for k := 0; k < ko; k++ {
@@ -338,7 +351,7 @@ func kqmmMain(mr, ko int) string {
 		p("            {")
 		p("                let xq = kxq(x%d, xe);", r)
 		p("                let dx = kxd(x%d, xe);", r)
-		p("                let sx = f32(kdot4(ones, xq));")
+		p("                let sx = f32(ksum4(xq));")
 		for k := 0; k < ko; k++ {
 			p("                a%d_%d = a%d_%d + dx * (s%d * f32(kdot4(q%d, xq)) - m%d * sx);", r, k, r, k, k, k, k)
 		}
@@ -399,7 +412,6 @@ func iqmmxMain(ko int) string {
 	p("    if (mixed) {")
 	p("        T = per * iqp.m;")
 	p("    }")
-	p("    let ones = 0x01010101u;")
 	for k := 0; k < ko; k++ {
 		p("    let w%d = min(j0 + %du * G, iqp.cols - 1u) * rs;", k, k)
 		p("    var a%d = 0.0;", k)
@@ -432,8 +444,8 @@ func iqmmxMain(ko int) string {
 	p("        let dx = kxd(xr, xe) * wt;")
 	p("        var sx = vec4<f32>(0.0);")
 	p("        if (IQTYPE == 19u || IQTYPE == 29u) {")
-	p("            sx = vec4<f32>(f32(dot4I8Packed(ones, xq0.x) + dot4I8Packed(ones, xq0.y)), f32(dot4I8Packed(ones, xq0.z) + dot4I8Packed(ones, xq0.w)),")
-	p("                f32(dot4I8Packed(ones, xq1.x) + dot4I8Packed(ones, xq1.y)), f32(dot4I8Packed(ones, xq1.z) + dot4I8Packed(ones, xq1.w)));")
+	p("            sx = vec4<f32>(f32(ksum(xq0.x) + ksum(xq0.y)), f32(ksum(xq0.z) + ksum(xq0.w)),")
+	p("                f32(ksum(xq1.x) + ksum(xq1.y)), f32(ksum(xq1.z) + ksum(xq1.w)));")
 	p("        }")
 	for k := 0; k < ko; k++ {
 		p("        a%d = a%d + dx * idot(isub(eb + w%d, ib), xq0, xq1, sx);", k, k, k)
@@ -516,7 +528,6 @@ func iqmmgMain(mr, ko int) string {
 	p("    let j0 = wid.x * G * %du + lid.x / S;", ko)
 	p("    let rs = iqp.nb * iqp.bwords;")
 	p("    let T = iqp.nb * 8u;")
-	p("    let ones = 0x01010101u;")
 	p("    let eo = iqp.woff + eOff(moeIds[gb]);")
 	for k := 0; k < ko; k++ {
 		p("    let w%d = eo + min(j0 + %du * G, iqp.cols - 1u) * rs;", k, k)
@@ -555,8 +566,8 @@ func mmgChunk(p func(string, ...any), mr, ko int, cond string) {
 		p("                let dx = kxd(x%d, xe);", r)
 		p("                var sx = vec4<f32>(0.0);")
 		p("                if (isIQ1()) {")
-		p("                    sx = vec4<f32>(f32(dot4I8Packed(ones, xq0.x) + dot4I8Packed(ones, xq0.y)), f32(dot4I8Packed(ones, xq0.z) + dot4I8Packed(ones, xq0.w)),")
-		p("                        f32(dot4I8Packed(ones, xq1.x) + dot4I8Packed(ones, xq1.y)), f32(dot4I8Packed(ones, xq1.z) + dot4I8Packed(ones, xq1.w)));")
+		p("                    sx = vec4<f32>(f32(ksum(xq0.x) + ksum(xq0.y)), f32(ksum(xq0.z) + ksum(xq0.w)),")
+		p("                        f32(ksum(xq1.x) + ksum(xq1.y)), f32(ksum(xq1.z) + ksum(xq1.w)));")
 		p("                }")
 		for k := 0; k < ko; k++ {
 			p("                a%d_%d = a%d_%d + dx * idot(d%d, xq0, xq1, sx);", r, k, r, k, k)
