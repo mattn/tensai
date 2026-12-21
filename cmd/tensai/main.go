@@ -34,7 +34,7 @@ import (
 	"github.com/mattn/tensai/internal/simd"
 )
 
-const version = "0.0.41"
+const version = "0.0.42"
 
 // revision is stamped by the release build (-X main.revision=...).
 var revision = "HEAD"
