@@ -83,6 +83,24 @@ struct IQParams {
 @group(0) @binding(4) var<storage, read_write> iqo: array<f32>;
 @group(0) @binding(5) var<storage, read> iqb: array<f32>;
 
+// An expert bank too big for one buffer is bound a slice at a time:
+// pad4 holds the slice's experts [lo, hi) as lo | hi << 16, 0 for a bank
+// bound whole. eIn says whether expert e is in the slice, and eOff where
+// its weights start in it, a pick outside clamped to a valid one whose
+// product is then dropped.
+fn eIn(e: u32) -> bool {
+    let r = iqp.pad4;
+    return r == 0u || (e >= (r & 0xffffu) && e < (r >> 16u));
+}
+fn eOff(e: u32) -> u32 {
+    let r = iqp.pad4;
+    if (r == 0u) {
+        return e * iqp.pad0;
+    }
+    let lo = r & 0xffffu;
+    return (clamp(e, lo, (r >> 16u) - 1u) - lo) * iqp.pad0;
+}
+
 const T1S: u32 = 0u;
 const T2XXS: u32 = 4096u;
 const T2XS: u32 = 4608u;
@@ -571,13 +589,17 @@ fn iq_moe(@builtin(workgroup_id) wid: vec3<u32>,
             let b = u / 8u;
             let ib = u % 8u;
             loadxs(xrow(xr), 64u * b + 8u * ib);
-            let row = iqp.woff + moeIds[p] * iqp.pad0 + b * iqp.bwords;
+            let e = moeIds[p];
+            if (!eIn(e)) {
+                w = 0.0;
+            }
+            let row = iqp.woff + eOff(e) + b * iqp.bwords;
             xsdot(lid.x, 0u, row, rs, ib, jl, G, K, w);
         }
     }
     let o = xsred(lid.x, S, K);
     let j = j0 + lid.x;
-    if (lid.x < G * K && j < iqp.cols) {
+    if (lid.x < G * K && j < iqp.cols && (mixed || eIn(moeIds[pk]))) {
         let at = iqp.coff + j + pk * iqp.ocols;
         var v = o;
         if ((iqp.flags & 2u) != 0u) {
@@ -670,7 +692,7 @@ func iqPack(t uint32, src, dst []byte) {
 // spends, decoded through codebook tables inside the kernel.
 type IQMatrix struct {
 	g          *Device
-	buf        uintptr
+	bufs       []uintptr // one, or one a part when the parts are more than a buffer binds
 	bytes      uint64
 	rows, cols int
 	parts      []iqGPUPart
@@ -681,6 +703,8 @@ type iqGPUPart struct {
 	typ          uint32
 	col0, cols   int
 	woff, bwords int
+	buf          uintptr // where the part's words are, woff into it
+	bytes        uint64
 }
 
 // iqPipe is the kernel specialized to one i-quant type: the type is a
@@ -858,6 +882,29 @@ func (g *Device) UploadIQ(q *quant.IQMatrix) (*IQMatrix, error) {
 	for i, p := range merged {
 		iqPack(p.Type, p.Data, packed[parts[i].woff*4:])
 	}
+	// A matrix more than the device binds at once -- a vocabulary's
+	// output projection, say -- goes up a run of columns a buffer, each
+	// run its own dispatch as a part already is.
+	split := g.maxStorage != 0 && uint64(len(packed)) > g.maxStorage
+	if split {
+		var runs []iqGPUPart
+		for _, p := range parts {
+			colBytes := uint64(nb * p.bwords * 4)
+			per := int(g.maxStorage / colBytes)
+			if per == 0 {
+				return nil, g.checkSize(colBytes * 2)
+			}
+			for c := 0; c < p.cols; c += per {
+				r := p
+				r.col0, r.cols, r.woff = p.col0+c, min(per, p.cols-c), 0
+				r.bytes = uint64(r.cols) * colBytes
+				// Where the run starts in packed, for the upload below.
+				r.buf = uintptr(p.woff*4) + uintptr(uint64(c)*colBytes)
+				runs = append(runs, r)
+			}
+		}
+		parts = runs
+	}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -872,6 +919,24 @@ func (g *Device) UploadIQ(q *quant.IQMatrix) (*IQMatrix, error) {
 		}
 	}
 	size := uint64(len(packed))
+	if split {
+		var bufs []uintptr
+		for i := range parts {
+			p := &parts[i]
+			buf := g.newBuffer(wgpuBufferUsageStorage|wgpuBufferUsageCopyDst, p.bytes)
+			if buf == 0 {
+				for _, b := range bufs {
+					fnBufferRelease(b)
+				}
+				return nil, errors.New("tensai: gpu buffer allocation failed")
+			}
+			fnQueueWriteBuffer(g.queue, buf, 0, unsafe.Pointer(&packed[p.buf]), uintptr(p.bytes))
+			p.buf = buf
+			bufs = append(bufs, buf)
+		}
+		runtime.KeepAlive(&packed)
+		return &IQMatrix{g: g, bufs: bufs, bytes: size, rows: q.Rows, cols: q.Cols, parts: parts}, nil
+	}
 	if err := g.checkSize(size); err != nil {
 		return nil, err
 	}
@@ -881,7 +946,10 @@ func (g *Device) UploadIQ(q *quant.IQMatrix) (*IQMatrix, error) {
 	}
 	fnQueueWriteBuffer(g.queue, buf, 0, unsafe.Pointer(&packed[0]), uintptr(size))
 	runtime.KeepAlive(&packed)
-	return &IQMatrix{g: g, buf: buf, bytes: size, rows: q.Rows, cols: q.Cols, parts: parts}, nil
+	for i := range parts {
+		parts[i].buf, parts[i].bytes = buf, size
+	}
+	return &IQMatrix{g: g, bufs: []uintptr{buf}, bytes: size, rows: q.Rows, cols: q.Cols, parts: parts}, nil
 }
 
 // UploadBlocks copies a weight stored as GGUF blocks of type t -- an
@@ -907,7 +975,9 @@ func (q *IQMatrix) Free() {
 		return
 	}
 	q.freed = true
-	q.g.dropBuffer(q.buf)
+	for _, b := range q.bufs {
+		q.g.dropBuffer(b)
+	}
 }
 
 // MatMul computes x @ Q on the Device: x's last axis must equal the weight
@@ -1059,7 +1129,7 @@ func (q *IQMatrix) matmul(x, bias, dst *Tensor, flags uint32, streams int) (*Ten
 		bufParams, offParams, release := g.paramsBuffer(unsafe.Pointer(&params[0]), 64)
 		entries := [6]wgpuBindGroupEntry{
 			{binding: 0, buffer: bufParams, offset: offParams, size: 64},
-			{binding: 1, buffer: q.buf, size: q.bytes},
+			{binding: 1, buffer: p.buf, size: p.bytes},
 			{binding: 2, buffer: g.pipes.iqTab, size: iqTabWords * 4},
 			bind(3, x),
 			out,
@@ -1097,8 +1167,10 @@ func (q *IQMatrix) matmul(x, bias, dst *Tensor, flags uint32, streams int) (*Ten
 // memory, one layer's gate, up or down projections of every expert, so a
 // routed step multiplies by whichever experts it picks in one dispatch.
 type IQExperts struct {
-	g               *Device
-	buf             uintptr
+	g *Device
+	// slices hold the experts, one buffer unless the bank is more than
+	// the device binds at once.
+	slices          []iqSlice
 	bytes           uint64
 	typ             uint32
 	rows, cols, n   int
@@ -1106,9 +1178,24 @@ type IQExperts struct {
 	freed           bool
 }
 
+// iqSlice is the experts [lo, hi) of a bank in a buffer of their own.
+type iqSlice struct {
+	buf    uintptr
+	bytes  uint64
+	lo, hi int
+}
+
+// code is the slice as the kernels' pad4 takes it, 0 for a whole bank.
+func (q *IQExperts) code(s iqSlice) uint32 {
+	if len(q.slices) == 1 {
+		return 0
+	}
+	return uint32(s.lo) | uint32(s.hi)<<16
+}
+
 // UploadIQExperts copies experts, each rows inputs by cols outputs in
-// GGUF type t stored as the file stores one expert's slab, into one
-// Device buffer.
+// GGUF type t stored as the file stores one expert's slab, into Device
+// memory: one buffer, or as many as the device's binding limit takes.
 func (g *Device) UploadIQExperts(t uint32, rows, cols int, experts [][]byte) (*IQExperts, error) {
 	bb := blockBytes(t)
 	if bb == 0 || rows%256 != 0 || cols == 0 || len(experts) == 0 {
@@ -1134,15 +1221,32 @@ func (g *Device) UploadIQExperts(t uint32, rows, cols int, experts [][]byte) (*I
 		return nil, err
 	}
 	size := uint64(len(packed))
-	if err := g.checkSize(size); err != nil {
-		return nil, err
+	ebytes := uint64(estride * 4)
+	per := len(experts)
+	if g.maxStorage != 0 && size > g.maxStorage {
+		per = int(g.maxStorage / ebytes)
+		if per == 0 || len(experts) > 0xffff {
+			return nil, g.checkSize(ebytes * uint64(max(per, 1)) * 2)
+		}
+	}
+	var slices []iqSlice
+	drop := func() {
+		for _, s := range slices {
+			fnBufferRelease(s.buf)
+		}
 	}
 	uncapturedCB = ""
-	buf := g.newBuffer(wgpuBufferUsageStorage|wgpuBufferUsageCopyDst, size)
-	if buf == 0 {
-		return nil, errors.New("tensai: gpu buffer allocation failed")
+	for lo := 0; lo < len(experts); lo += per {
+		hi := min(lo+per, len(experts))
+		n := uint64(hi-lo) * ebytes
+		buf := g.newBuffer(wgpuBufferUsageStorage|wgpuBufferUsageCopyDst, n)
+		if buf == 0 {
+			drop()
+			return nil, errors.New("tensai: gpu buffer allocation failed")
+		}
+		fnQueueWriteBuffer(g.queue, buf, 0, unsafe.Pointer(&packed[uint64(lo)*ebytes]), uintptr(n))
+		slices = append(slices, iqSlice{buf: buf, bytes: n, lo: lo, hi: hi})
 	}
-	fnQueueWriteBuffer(g.queue, buf, 0, unsafe.Pointer(&packed[0]), uintptr(size))
 	runtime.KeepAlive(&packed)
 	// The write goes through host-visible staging that wgpu holds until
 	// a submission retires, and that heap is a fraction of the device's
@@ -1159,10 +1263,10 @@ func (g *Device) UploadIQExperts(t uint32, rows, cols int, experts [][]byte) (*I
 	if uncapturedCB != "" {
 		err := fmt.Errorf("tensai: gpu expert bank of %d bytes: %s", size, uncapturedCB)
 		uncapturedCB = ""
-		fnBufferRelease(buf)
+		drop()
 		return nil, err
 	}
-	return &IQExperts{g: g, buf: buf, bytes: size, typ: t, rows: rows, cols: cols, n: len(experts), bwords: bw, estride: estride}, nil
+	return &IQExperts{g: g, slices: slices, bytes: size, typ: t, rows: rows, cols: cols, n: len(experts), bwords: bw, estride: estride}, nil
 }
 
 // Bytes is the Device memory the bank holds.
@@ -1176,7 +1280,9 @@ func (q *IQExperts) Free() {
 		return
 	}
 	q.freed = true
-	q.g.dropBuffer(q.buf)
+	for _, s := range q.slices {
+		q.g.dropBuffer(s.buf)
+	}
 }
 
 // MatMulPicked writes, for each of the picks experts ids names (u32
@@ -1284,25 +1390,33 @@ func (q *IQExperts) run(x, ids, w *Tensor, picks, tokens int, out *Tensor, ocols
 		q.typ, 0, uint32(coff), uint32(ocols),
 		uint32(picks), flags, uint32(q.estride), uint32(kn), uint32(picks), uint32(lanes),
 	}
-	bufParams, offParams, release := g.paramsBuffer(unsafe.Pointer(&params[0]), 64)
-	defer release()
 	wEntry := bind(7, ids) // stands in when unmixed; flags gate the read
 	if w != nil {
 		wEntry = bind(7, w)
 	}
-	entries := [7]wgpuBindGroupEntry{
-		{binding: 0, buffer: bufParams, offset: offParams, size: 64},
-		{binding: 1, buffer: q.buf, size: q.bytes},
-		{binding: 2, buffer: g.pipes.iqTab, size: iqTabWords * 4},
-		bind(3, x),
-		bind(4, out),
-		bind(6, ids),
-		wEntry,
+	for i, sl := range q.slices {
+		params[14] = q.code(sl)
+		if i > 0 && flags&4 != 0 {
+			params[9] |= 2 // a later slice adds to the mixed row
+		}
+		bufParams, offParams, release := g.paramsBuffer(unsafe.Pointer(&params[0]), 64)
+		defer release()
+		entries := [7]wgpuBindGroupEntry{
+			{binding: 0, buffer: bufParams, offset: offParams, size: 64},
+			{binding: 1, buffer: sl.buf, size: sl.bytes},
+			{binding: 2, buffer: g.pipes.iqTab, size: iqTabWords * 4},
+			bind(3, x),
+			bind(4, out),
+			bind(6, ids),
+			wEntry,
+		}
+		bg := g.cachedBindGroup(k.moeLay, entries[:])
+		runtime.KeepAlive(&entries)
+		if err := g.dispatch(k.moe, bg, uint32(wg), uint32(ys), 1); err != nil {
+			return err
+		}
 	}
-	bg := g.cachedBindGroup(k.moeLay, entries[:])
-	runtime.KeepAlive(&entries)
-	gy := uint32(ys)
-	return g.dispatch(k.moe, bg, uint32(wg), gy, 1)
+	return nil
 }
 
 // xsMinGroups is how many workgroups a dispatch keeps the device fed
@@ -1430,24 +1544,33 @@ func (q *IQExperts) runInt8(k iqPipe, x, ids, w *Tensor, picks, tokens, all int,
 		q.typ, 0, uint32(coff), uint32(ocols),
 		uint32(picks), flags &^ 16, uint32(q.estride), uint32(mmxOuts), uint32(picks), uint32(lanes), 0, uint32(nx * q.rows / 4),
 	}
-	bufParams, offParams, release := g.paramsBuffer(unsafe.Pointer(&params[0]), 64)
-	defer release()
 	wEntry := bind(7, ids) // stands in when unmixed; flags gate the read
 	if w != nil {
 		wEntry = bind(7, w)
 	}
-	entries := [7]wgpuBindGroupEntry{
-		{binding: 0, buffer: bufParams, offset: offParams, size: 64},
-		{binding: 1, buffer: q.buf, size: q.bytes},
-		{binding: 2, buffer: g.pipes.iqTab, size: iqTabWords * 4},
-		q8x,
-		bind(4, out),
-		bind(6, ids),
-		wEntry,
+	for i, sl := range q.slices {
+		params[14] = q.code(sl)
+		if i > 0 && flags&4 != 0 {
+			params[9] |= 2 // a later slice adds to the mixed row
+		}
+		bufParams, offParams, release := g.paramsBuffer(unsafe.Pointer(&params[0]), 64)
+		defer release()
+		entries := [7]wgpuBindGroupEntry{
+			{binding: 0, buffer: bufParams, offset: offParams, size: 64},
+			{binding: 1, buffer: sl.buf, size: sl.bytes},
+			{binding: 2, buffer: g.pipes.iqTab, size: iqTabWords * 4},
+			q8x,
+			bind(4, out),
+			bind(6, ids),
+			wEntry,
+		}
+		bg := g.cachedBindGroup(k.mmxLay, entries[:])
+		runtime.KeepAlive(&entries)
+		if err := g.dispatch(k.mmx, bg, uint32(wg), uint32(ys), 1); err != nil {
+			return err
+		}
 	}
-	bg := g.cachedBindGroup(k.mmxLay, entries[:])
-	runtime.KeepAlive(&entries)
-	return g.dispatch(k.mmx, bg, uint32(wg), uint32(ys), 1)
+	return nil
 }
 
 // mmgRows is iq_mmg's rows a step.
@@ -1515,21 +1638,28 @@ func (q *IQExperts) MatMulGrouped(x, groups *Tensor, maxGroups, perRow, xrows in
 		q.typ, 0, uint32(coff), uint32(ocols),
 		0, 0, uint32(q.estride), uint32(mmxOuts), uint32(perRow), uint32(lanes), 0, uint32(xrows * q.rows / 4),
 	}
-	bufParams, offParams, release := g.paramsBuffer(unsafe.Pointer(&params[0]), 64)
-	defer release()
-	entries := [6]wgpuBindGroupEntry{
-		{binding: 0, buffer: bufParams, offset: offParams, size: 64},
-		{binding: 1, buffer: q.buf, size: q.bytes},
-		{binding: 2, buffer: g.pipes.iqTab, size: iqTabWords * 4},
-		q8x,
-		bind(4, out),
-		bind(6, groups),
-	}
 	v := 1
 	if single {
 		v = 0
 	}
-	bg := g.cachedBindGroup(k.mmgLay[v], entries[:])
-	runtime.KeepAlive(&entries)
-	return g.dispatch(k.mmg[v], bg, uint32(wg), uint32(maxGroups), 1)
+	// Each slice runs the groups of its own experts.
+	for _, sl := range q.slices {
+		params[14] = q.code(sl)
+		bufParams, offParams, release := g.paramsBuffer(unsafe.Pointer(&params[0]), 64)
+		defer release()
+		entries := [6]wgpuBindGroupEntry{
+			{binding: 0, buffer: bufParams, offset: offParams, size: 64},
+			{binding: 1, buffer: sl.buf, size: sl.bytes},
+			{binding: 2, buffer: g.pipes.iqTab, size: iqTabWords * 4},
+			q8x,
+			bind(4, out),
+			bind(6, groups),
+		}
+		bg := g.cachedBindGroup(k.mmgLay[v], entries[:])
+		runtime.KeepAlive(&entries)
+		if err := g.dispatch(k.mmg[v], bg, uint32(wg), uint32(maxGroups), 1); err != nil {
+			return err
+		}
+	}
+	return nil
 }

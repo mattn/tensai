@@ -205,7 +205,18 @@ func TestGPUIQExperts(t *testing.T) {
 	g := openTestGPU(t)
 	defer g.Close()
 	rng := rand.New(rand.NewPCG(73, 0))
+	// Each type runs with the bank in one buffer and, as on a device
+	// that binds less (dzn binds 128 MiB), split two experts a buffer.
+	type tc struct {
+		typ    uint32
+		sliced bool
+	}
+	var cases []tc
 	for _, typ := range []uint32{quant.IQ1S, quant.IQ1M, quant.IQ2XXS, quant.IQ2XS} {
+		cases = append(cases, tc{typ, false}, tc{typ, true})
+	}
+	for _, c := range cases {
+		typ := c.typ
 		const rows, cols, n = 512, 40, 5
 		// The experts run over int8 activations.
 		const tol = 1e-2
@@ -216,9 +227,17 @@ func TestGPUIQExperts(t *testing.T) {
 			raw = append(raw, d)
 			ref = append(ref, iqDequant(t, typ, rows, cols, d))
 		}
+		limit := g.maxStorage
+		if c.sliced {
+			g.maxStorage = uint64(rows/256*blockWords(typ)*cols*4) * 2
+		}
 		bank, err := g.UploadIQExperts(typ, rows, cols, raw)
+		g.maxStorage = limit
 		if err != nil {
 			t.Fatal(err)
+		}
+		if c.sliced && len(bank.slices) != 3 {
+			t.Fatalf("type %d: %d slices, want 3", typ, len(bank.slices))
 		}
 		picks := []int{3, 0, 4}
 		w := []float32{0.5, -0.25, 2}
@@ -615,9 +634,19 @@ func TestGPUKQuantMatMul(t *testing.T) {
 			}
 		}
 		ref := iqDequant(t, tc.typ, rows, cols, data)
+		// The wide cases also go up as a device that binds less takes
+		// them: a run of columns a buffer.
+		limit := g.maxStorage
+		if tc.cols > 1000 {
+			g.maxStorage = uint64(len(data)) / 3
+		}
 		gq, err := g.UploadBlocks(tc.typ, rows, cols, data)
+		g.maxStorage = limit
 		if err != nil {
 			t.Fatal(err)
+		}
+		if tc.cols > 1000 && len(gq.bufs) < 3 {
+			t.Fatalf("%s: %d buffers, want the matrix split", tc.name, len(gq.bufs))
 		}
 		x := randTensor(rng, m, rows)
 		gx, _ := g.Upload(x)
