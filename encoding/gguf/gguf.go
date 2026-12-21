@@ -283,10 +283,17 @@ func NewFile(r io.ReaderAt) (*File, error) {
 		for j := range dims {
 			dims[j] = int(d.u64())
 		}
+		// Some GGUF writers emit every tensor with GGML_MAX_DIMS=4 and
+		// trailing unit axes (e.g. [in, out, 1, 1] for a 2D weight).
+		// Trim trailing size-1 axes (matching ggml_n_dims) so 1D/2D/3D
+		// tensors keep their natural rank.
+		for len(dims) > 1 && dims[len(dims)-1] == 1 {
+			dims = dims[:len(dims)-1]
+		}
 		// GGUF stores ne[0] fastest-varying; tensai shapes are row-major.
-		t.shape = make([]int, nDims)
+		t.shape = make([]int, len(dims))
 		for j := range dims {
-			t.shape[nDims-1-uint32(j)] = dims[j]
+			t.shape[len(dims)-1-j] = dims[j]
 		}
 		t.typ = d.u32()
 		t.offset = int64(d.u64())

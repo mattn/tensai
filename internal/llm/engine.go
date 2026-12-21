@@ -330,8 +330,9 @@ func Open(o Options) (*Engine, error) {
 
 	// A checkpoint of another architecture trained on the harmony format
 	// -- LLM-jp-4 is a Llama -- speaks gpt-oss's markers, which only its
-	// own template says.
-	if model.cfg.ChatStyle == "" && strings.Contains(model.cfg.ChatTemplate, "<|start|>system<|message|>") {
+	// own template says. Muse Glimmer 1.5 shares <|start|>system<|message|>
+	// but uses <|eot|> and recipient routing instead of harmony channels.
+	if model.cfg.ChatStyle == "" && model.cfg.ModelType != "muse-glimmer" && strings.Contains(model.cfg.ChatTemplate, "<|start|>system<|message|>") {
 		model.cfg.ChatStyle = "gpt-oss"
 	}
 	// LLM-jp-3's instruction models are Llamas too, prompted Alpaca-style
@@ -354,6 +355,8 @@ func Open(o Options) (*Engine, error) {
 			system = "You are a helpful assistant."
 		case style == "gpt-oss":
 			system = harmonySystem(model.cfg.ChatTemplate, time.Now())
+		case style == "muse-glimmer" || style == "muse_glimmer":
+			system = museGlimmerSystem(model.cfg.ChatTemplate, time.Now(), "", nil, o.Think)
 		case style == "llm-jp-3":
 			// The template writes this sentence for any system message,
 			// whatever it says.
@@ -367,6 +370,8 @@ func Open(o Options) (*Engine, error) {
 		default:
 			system = DefaultSystem
 		}
+	} else if (style == "muse-glimmer" || style == "muse_glimmer") && system != "" && !strings.Contains(system, "# Valid recipients:") {
+		system = museGlimmerSystem(model.cfg.ChatTemplate, time.Now(), system, nil, o.Think)
 	}
 	tm := templateFor(style, o.Think)
 	// The family table says which markers the model speaks, and only a
@@ -478,7 +483,16 @@ func Open(o Options) (*Engine, error) {
 			total += kvDim
 			widest = max(widest, kvDim)
 		}
-		maxCtx := (2 << 30) / (2 * total * 4)
+		kvBudget := 2 << 30
+		if model.cfg.HiddenSize >= 4096 {
+			// Large models leave much less device headroom after their
+			// weights; cap the KV cache so the blocks still fit.
+			kvBudget = 512 << 20
+		}
+		maxCtx := kvBudget / (2 * total * 4)
+		if model.cfg.HiddenSize >= 4096 && maxCtx > 4096 {
+			maxCtx = 4096
+		}
 		if lim := g.StorageLimit(); lim > 0 {
 			if perBuf := int(lim / uint64(widest*4)); perBuf < maxCtx {
 				maxCtx = perBuf
@@ -893,6 +907,8 @@ func (e *Engine) parseCalls(s string) (string, []toolCall) {
 		return content, calls
 	case "qwen3xml":
 		return parseXMLToolCalls(s, e.tools)
+	case "muse":
+		return parseMuseToolCalls(s, e.tools)
 	}
 	content, calls := parseToolCalls(s)
 	if len(calls) == 0 {
@@ -1266,13 +1282,34 @@ func (e *Engine) Chat(in io.Reader, w io.Writer, n int) {
 	}
 }
 
+// ModelName returns the display name of the loaded checkpoint: the
+// GGUF file name without its extension, the Hugging Face repo, or the
+// checkpoint directory name, falling back to "tensai".
+func (e *Engine) ModelName() string {
+	switch {
+	case e.opts.GGUF != "":
+		return strings.TrimSuffix(filepath.Base(e.opts.GGUF), ".gguf")
+	case e.opts.Data != "":
+		if orig := Origin(e.opts.Data); orig != "" {
+			return orig
+		}
+		if e.opts.Repo != "" {
+			return e.opts.Repo
+		}
+		return filepath.Base(e.opts.Data)
+	case e.opts.Repo != "":
+		return e.opts.Repo
+	}
+	return "tensai"
+}
+
 // Serve blocks on an OpenAI-compatible /v1/chat/completions server,
 // with a demo page on GET /, and /v1/embeddings too when embed is not
 // nil. A non-empty apiKey guards the /v1 routes behind an
 // Authorization: Bearer header.
 func (e *Engine) Serve(addr, apiKey string, embed *EmbedServer) error {
 	s := &server{
-		apiKey: apiKey, engine: e, embed: embed,
+		apiKey: apiKey, engine: e, embed: embed, modelName: e.ModelName(),
 		model: e.model, tok: e.tok, system: e.system, nCtx: e.nCtx,
 		temp: e.opts.Temp, topP: e.opts.TopP, penalty: e.penalty(), imEnd: e.imEnd, eot: e.eot,
 		tm: e.tm, prefill: e.prefill, step: e.step, reset: e.reset,
@@ -2074,6 +2111,9 @@ const llmjp3System = "以下は、タスクを説明する指示です。要求�
 // split separates a turn's reasoning from its answer, dropping the
 // markers around both.
 func (tm tmpl) split(s string) (reason, rest string) {
+	if tm.toolCalls == "muse" {
+		return splitMuseTurn(s)
+	}
 	rest = s
 	if tm.reasonOpen != "" {
 		reason, rest = splitReasoning(s, tm.reasonOpen, tm.reasonClose)
@@ -2107,6 +2147,24 @@ func templateFor(modelType string, think bool) tmpl {
 			bos:      "<s>",
 			userOpen: "\n\n### 指示:\n", asstOpen: "\n\n### 応答:\n", asstClose: "</s>",
 			stops: []string{"</s>"}, bareTurns: true,
+		}
+	}
+	if modelType == "muse-glimmer" || modelType == "muse_glimmer" {
+		// Muse Spark Open format: <|begin_of_text|>, <|start|>role<|message|>
+		// ...<|eot|> blocks with no separator between turns. Assistant turns
+		// route private reasoning to=self followed by <|eom|> and the reply
+		// to=user followed by <|eot|>; tool calls use ATEM XML blocks.
+		return tmpl{
+			bos:     "<|begin_of_text|>",
+			sysOpen: "<|start|>system<|message|>", sysClose: "<|eot|>",
+			userOpen: "<|start|>user<|message|>", userClose: "<|eot|>",
+			asstOpen: "<|start|>assistant", asstClose: "<|eot|>",
+			bareTurns:   true,
+			stops:       []string{"<|eot|>", "<|end_of_text|>"},
+			toolCalls:   "muse",
+			reasonOpen:  " to=self<|message|>",
+			reasonClose: "<|eom|><|start|>assistant to=user<|message|>",
+			answerOpen:  " to=user<|message|>",
 		}
 	}
 	if modelType == "gpt-oss" {

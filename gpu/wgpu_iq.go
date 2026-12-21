@@ -714,6 +714,7 @@ type iqPipe struct {
 	moe, moeLay      uintptr    // iq_moe, the expert-bank entry
 	kq, kqLay        uintptr    // kq_matmul, for the K-quants
 	mm, mmLay, mmMod [3]uintptr // kq_mm for 2, 4 and 8 rows a workgroup
+	imm, immLay      [4]uintptr // iq_mm for 1, 2, 4 and 8 rows a workgroup
 	q8x, q8xLay      uintptr    // kq_q8x, which quantizes kq_mm's rows
 	mmx, mmxLay      uintptr    // iq_mmx, the experts over int8 activations
 	mmg, mmgLay      [2]uintptr // iq_mmg1, iq_mmg4: the same with the picks grouped by expert
@@ -795,7 +796,8 @@ func (g *Device) iqPipeFor(t uint32) (iqPipe, error) {
 		}
 		k.q8xLay = fnPipelineGetLayout(k.q8x, 0)
 	} else if hasMMX(t) {
-		// The expert kernel over int8 activations, and their quantizer.
+		// The expert and dense i-quant kernels over int8 activations,
+		// and their quantizer.
 		k.mmMod[0] = g.makeModuleFrom(mmSrc + iqmmxMain(mmxOuts) + mmgShared + iqmmgMain(1, mmxOuts) + iqmmgMain(mmgRows, mmxOuts))
 		if k.mmMod[0] != 0 && uncapturedCB == "" {
 			k.mmx = g.makePipelineIn(k.mmMod[0], "iq_mmx")
@@ -817,6 +819,23 @@ func (g *Device) iqPipeFor(t uint32) (iqPipe, error) {
 		k.mmgLay[0] = fnPipelineGetLayout(k.mmg[0], 0)
 		k.mmgLay[1] = fnPipelineGetLayout(k.mmg[1], 0)
 		k.q8xLay = fnPipelineGetLayout(k.q8x, 0)
+
+		k.mmMod[1] = g.makeModuleFrom(mmSrc + iqmmMain(1, mmOuts) + iqmmMain(2, mmOuts) + iqmmMain(4, mmOuts) + iqmmMain(8, mmOuts))
+		if k.mmMod[1] != 0 && uncapturedCB == "" {
+			for i := range k.imm {
+				k.imm[i] = g.makePipelineIn(k.mmMod[1], fmt.Sprintf("iq_mm%d", 1<<i))
+				if k.imm[i] == 0 || uncapturedCB != "" {
+					k.err = fmt.Errorf("tensai: gpu int8 dense i-quant kernel for type %d did not compile: %s", t, uncapturedCB)
+					uncapturedCB = ""
+					return k, k.err
+				}
+				k.immLay[i] = fnPipelineGetLayout(k.imm[i], 0)
+			}
+		} else {
+			k.err = fmt.Errorf("tensai: gpu int8 dense i-quant module for type %d did not compile: %s", t, uncapturedCB)
+			uncapturedCB = ""
+			return k, k.err
+		}
 	}
 	return k, nil
 }
@@ -825,12 +844,16 @@ func (g *Device) iqPipeFor(t uint32) (iqPipe, error) {
 func (g *Device) releaseIQ() {
 	p := &g.pipes
 	for _, k := range p.iqPipes {
-		for _, l := range append([]uintptr{k.lay, k.moeLay, k.kqLay, k.q8xLay, k.mmxLay, k.mmgLay[0], k.mmgLay[1]}, k.mmLay[:]...) {
+		lays := append([]uintptr{k.lay, k.moeLay, k.kqLay, k.q8xLay, k.mmxLay, k.mmgLay[0], k.mmgLay[1]}, k.mmLay[:]...)
+		lays = append(lays, k.immLay[:]...)
+		for _, l := range lays {
 			if l != 0 {
 				fnLayoutRelease(l)
 			}
 		}
-		for _, q := range append([]uintptr{k.pipe, k.moe, k.kq, k.q8x, k.mmx, k.mmg[0], k.mmg[1]}, k.mm[:]...) {
+		pipes := append([]uintptr{k.pipe, k.moe, k.kq, k.q8x, k.mmx, k.mmg[0], k.mmg[1]}, k.mm[:]...)
+		pipes = append(pipes, k.imm[:]...)
+		for _, q := range pipes {
 			if q != 0 {
 				fnPipelineRelease(q)
 			}
@@ -919,16 +942,28 @@ func (g *Device) UploadIQ(q *quant.IQMatrix) (*IQMatrix, error) {
 		}
 	}
 	size := uint64(len(packed))
+	uncapturedCB = ""
 	if split {
 		var bufs []uintptr
+		drop := func() {
+			for _, b := range bufs {
+				fnBufferRelease(b)
+			}
+		}
 		for i := range parts {
 			p := &parts[i]
 			buf := g.newBuffer(wgpuBufferUsageStorage|wgpuBufferUsageCopyDst, p.bytes)
-			if buf == 0 {
-				for _, b := range bufs {
-					fnBufferRelease(b)
+			if buf == 0 || uncapturedCB != "" {
+				if buf != 0 {
+					fnBufferRelease(buf)
 				}
-				return nil, errors.New("tensai: gpu buffer allocation failed")
+				drop()
+				msg := uncapturedCB
+				uncapturedCB = ""
+				if msg == "" {
+					msg = "gpu buffer allocation failed"
+				}
+				return nil, fmt.Errorf("tensai: %s", msg)
 			}
 			fnQueueWriteBuffer(g.queue, buf, 0, unsafe.Pointer(&packed[p.buf]), uintptr(p.bytes))
 			p.buf = buf
@@ -941,8 +976,16 @@ func (g *Device) UploadIQ(q *quant.IQMatrix) (*IQMatrix, error) {
 		return nil, err
 	}
 	buf := g.newBuffer(wgpuBufferUsageStorage|wgpuBufferUsageCopyDst, size)
-	if buf == 0 {
-		return nil, errors.New("tensai: gpu buffer allocation failed")
+	if buf == 0 || uncapturedCB != "" {
+		if buf != 0 {
+			fnBufferRelease(buf)
+		}
+		msg := uncapturedCB
+		uncapturedCB = ""
+		if msg == "" {
+			msg = "gpu buffer allocation failed"
+		}
+		return nil, fmt.Errorf("tensai: %s", msg)
 	}
 	fnQueueWriteBuffer(g.queue, buf, 0, unsafe.Pointer(&packed[0]), uintptr(size))
 	runtime.KeepAlive(&packed)
@@ -1080,12 +1123,13 @@ func (q *IQMatrix) matmul(x, bias, dst *Tensor, flags uint32, streams int) (*Ten
 		bufOut = g.takeOutBuffer(outBytes)
 		out = wgpuBindGroupEntry{binding: 4, buffer: bufOut, size: outBytes}
 	}
-	// Several rows go to the multi-row kernels over int8 activations,
-	// quantized once for all the parts.
+	// Quantize activations to int8 once when any part uses an int8 kernel:
+	// K-quants/Q8_0 for multi-row batches (k.mm), and i-quants for both
+	// single-row decode and multi-row prefill (k.imm).
 	var q8x wgpuBindGroupEntry
-	if m > 1 {
-		k := g.pipes.iqPipes[q.parts[0].typ]
-		if k.q8x != 0 {
+	for _, p := range q.parts {
+		k := g.pipes.iqPipes[p.typ]
+		if k.q8x != 0 && (k.imm[0] != 0 || (m > 1 && k.mm[0] != 0)) {
 			var err error
 			if q8x, err = g.quantizeRows(k, x, q.rows, m, flags&16); err != nil {
 				if dst == nil {
@@ -1093,6 +1137,7 @@ func (q *IQMatrix) matmul(x, bias, dst *Tensor, flags uint32, streams int) (*Ten
 				}
 				return nil, err
 			}
+			break
 		}
 	}
 	// Each part writes its own run of columns.
@@ -1107,8 +1152,9 @@ func (q *IQMatrix) matmul(x, bias, dst *Tensor, flags uint32, streams int) (*Ten
 		lanes, kn, rows, wg, wgy := xsRows(q.rows/256*per, p.cols, m, 1)
 		k := g.pipes.iqPipes[p.typ]
 		mi := 0
-		multi := q8x.buffer != 0 && k.mm[0] != 0
-		if multi {
+		multiKQ := q8x.buffer != 0 && m > 1 && k.mm[0] != 0
+		multiIQ := q8x.buffer != 0 && k.imm[0] != 0
+		if multiKQ {
 			// Several rows: the multi-row kernel reads each weight once
 			// for a workgroup's rows, a group of lanes to an output.
 			lanes, rows = mmShape(q.rows/256*4, p.cols, m)
@@ -1117,13 +1163,20 @@ func (q *IQMatrix) matmul(x, bias, dst *Tensor, flags uint32, streams int) (*Ten
 			}
 			rows = 2 << mi
 			kn, wg, wgy = 1, (p.cols+256/lanes*mmOuts-1)/(256/lanes*mmOuts), (m+rows-1)/rows
+		} else if multiIQ {
+			lanes, rows = mmShape(q.rows/32, p.cols, m)
+			for 1<<mi < rows {
+				mi++
+			}
+			rows = 1 << mi
+			kn, wg, wgy = 1, (p.cols+256/lanes*mmOuts-1)/(256/lanes*mmOuts), (m+rows-1)/rows
 		}
 		params := [16]uint32{
 			uint32(q.rows), uint32(p.cols), uint32(q.rows / 256), uint32(p.bwords),
 			p.typ, uint32(p.woff), uint32(p.col0), uint32(q.cols),
 			uint32(m), flags, 0, uint32(kn), uint32(rows), uint32(lanes), uint32(streams), uint32(m * q.rows / 4),
 		}
-		if multi {
+		if multiKQ || multiIQ {
 			params[9] &^= 16 // the quantized rows are the GLU's product
 		}
 		bufParams, offParams, release := g.paramsBuffer(unsafe.Pointer(&params[0]), 64)
@@ -1137,10 +1190,13 @@ func (q *IQMatrix) matmul(x, bias, dst *Tensor, flags uint32, streams int) (*Ten
 		}
 		pipe, lay, es := k.pipe, k.lay, entries[:]
 		gx := uint32(wg)
-		if multi {
+		if multiKQ {
 			entries[3] = q8x
 			es = append(entries[:2:2], entries[3:]...)
 			pipe, lay = k.mm[mi], k.mmLay[mi]
+		} else if multiIQ {
+			entries[3] = q8x
+			pipe, lay = k.imm[mi], k.immLay[mi]
 		} else if k.kq != 0 {
 			// No tables: the K-quants decode in arithmetic.
 			es = append(entries[:2:2], entries[3:]...)
@@ -1475,7 +1531,14 @@ func (g *Device) quantizeRows(k iqPipe, x *Tensor, in, m int, glu uint32) (wgpuB
 	p := &g.pipes
 	if p.q8xSize < size {
 		if p.q8x != 0 {
-			g.dropBuffer(p.q8x)
+			if g.batchEnc != 0 {
+				// Earlier dispatches in this open batch may still reference
+				// the old q8x buffer and its cached bind groups, so defer
+				// recycling until after the batch submits.
+				g.putBuffer(wgpuBufferUsageStorage, p.q8xSize, p.q8x)
+			} else {
+				g.dropBuffer(p.q8x)
+			}
 		}
 		p.q8x = g.newBuffer(wgpuBufferUsageStorage, size)
 		p.q8xSize = size
@@ -1501,10 +1564,10 @@ func (g *Device) quantizeRows(k iqPipe, x *Tensor, in, m int, glu uint32) (wgpuB
 	return wgpuBindGroupEntry{binding: 3, buffer: p.q8x, size: size}, nil
 }
 
-// hasMMX reports whether the int8 expert kernel decodes type t.
+// hasMMX reports whether the int8 i-quant kernels decode type t.
 func hasMMX(t uint32) bool {
 	switch t {
-	case quant.IQ1S, quant.IQ1M, quant.IQ2XXS, quant.IQ2XS:
+	case quant.IQ1S, quant.IQ1M, quant.IQ2XXS, quant.IQ2XS, quant.IQ2S, quant.IQ3XXS, quant.IQ3S:
 		return true
 	}
 	return false

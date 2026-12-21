@@ -65,7 +65,7 @@ func ggufTokenizer(g *gguf.File) (*tokenizer.Tokenizer, error) {
 		// Llama 3's split with the word run widened to take combining
 		// marks and the zero-width joiners along with the letters.
 		preJSON = `{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}|\\p{M}|\\u200C|\\u200D)+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}`
-	case "gpt-4o":
+	case "gpt-4o", "inkling2":
 		preJSON = `{"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}`
 	case "gpt-2", "olmo", "":
 		preJSON = `{"type":"ByteLevel","use_regex":true}`
@@ -86,8 +86,8 @@ func ggufTokenizer(g *gguf.File) (*tokenizer.Tokenizer, error) {
 		}
 	}
 	t, err := tokenizer.NewBPE(vocab, merges, specials, json.RawMessage(preJSON))
-	if err == nil && pre == "qwen4" {
-		// Qwen4 splits like Qwen3.5 but was trained tiktoken-style: a
+	if err == nil && (pre == "qwen4" || pre == "inkling2") {
+		// Qwen4 and Muse Glimmer (inkling2) were trained tiktoken-style: a
 		// pre-token the vocabulary holds whole is never merged up to.
 		t.SetIgnoreMerges(true)
 	}
@@ -836,6 +836,25 @@ func blockShape(b *qblock, cfg config, i int) {
 		if i%2 == 0 {
 			b.window = cfg.SlidingWin
 		}
+	case "muse-glimmer":
+		// Three of every four layers slide a window with RoPE; the fourth
+		// attends globally with no positional encoding (NoPE). Post-attn
+		// and post-FFN norms use post_norm_eps (1e-8) rather than
+		// rms_norm_eps.
+		b.postNormEps = cfg.PostNormEps
+		if b.postNormEps == 0 {
+			b.postNormEps = museDefaultPostNormEps
+		}
+		swa := (i+1)%4 != 0
+		if i < len(cfg.SWAPattern) {
+			swa = cfg.SWAPattern[i]
+		}
+		if swa {
+			b.window = cfg.SlidingWin
+			b.ropeTheta = cfg.RopeThetaSWA
+		} else {
+			b.noPE = true
+		}
 	}
 	if cfg.NExpert > 0 {
 		b.topK = cfg.NExpertUsed
@@ -887,11 +906,11 @@ func loadGGUF(path string, bits int, direct, keepIQ, cache bool, vlog io.Writer)
 	}
 	arch, _ := g.String("general.architecture")
 	switch arch {
-	case "llama", "qwen2", "qwen3", "qwen35", "qwen4exp", "smollm3", "gemma3", "gemma4", "phi3", "qwen2moe", "qwen3moe", "gpt-oss", "k2-horizon":
+	case "llama", "qwen2", "qwen3", "qwen35", "qwen4exp", "smollm3", "gemma3", "gemma4", "phi3", "qwen2moe", "qwen3moe", "gpt-oss", "k2-horizon", "muse-glimmer":
 	case "modern-bert":
 		return nil, nil, fmt.Errorf("%s is an embedding model, which turns text into vectors rather than generating it: use \"tensai embed\", or serve it for /v1/embeddings", path)
 	default:
-		return nil, nil, fmt.Errorf("unsupported architecture %q (this example speaks qwen2(+moe), qwen3(+moe), qwen35, qwen4exp, llama, smollm3, gemma3, gemma4, phi3, gpt-oss, and k2-horizon)", arch)
+		return nil, nil, fmt.Errorf("unsupported architecture %q (this example speaks qwen2(+moe), qwen3(+moe), qwen35, qwen4exp, llama, smollm3, gemma3, gemma4, phi3, gpt-oss, k2-horizon, and muse-glimmer)", arch)
 	}
 	meta := func(key string) int64 {
 		n, _ := g.Int(arch + "." + key)
@@ -935,6 +954,11 @@ func loadGGUF(path string, bits int, direct, keepIQ, cache bool, vlog io.Writer)
 	}
 	if arch == "qwen4exp" {
 		if err := qwen4xConfig(g, &cfg); err != nil {
+			return nil, nil, err
+		}
+	}
+	if arch == "muse-glimmer" {
+		if err := museGlimmerConfig(g, &cfg); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -1578,9 +1602,9 @@ func loadGGUF(path string, bits int, direct, keepIQ, cache bool, vlog io.Writer)
 	}
 
 	// Only llama-converter architectures store q/k rows permuted
-	// (llama.cpp's SmolLM3 converter subclasses the Llama one).
+	// (llama.cpp's SmolLM3 and Muse Glimmer converters use NORM rope).
 	qPerm, kPerm := 0, 0
-	if arch == "llama" || arch == "smollm3" {
+	if arch == "llama" || arch == "smollm3" || arch == "muse-glimmer" {
 		qPerm, kPerm = cfg.Heads, cfg.KVHeads
 	}
 	headSz := cfg.HiddenSize / cfg.Heads
@@ -1835,6 +1859,9 @@ func loadGGUF(path string, bits int, direct, keepIQ, cache bool, vlog io.Writer)
 				if !cfg.SWAPattern[i] {
 					b.ropeFF = ropeFF
 				}
+			}
+			if _, _, ok := g.Info(p + "attn_gate.weight"); ok {
+				b.wAttnGate, b.qAttnGate = linAuto([]string{p + "attn_gate.weight"}, []int{0})
 			}
 			b.wo, b.qo = linAuto([]string{p + "attn_output.weight"}, []int{0})
 			switch {

@@ -33,7 +33,8 @@ type gpuMat interface {
 type gpuLayer struct {
 	ln1, ln2                   *gpu.Tensor
 	qNorm, kNorm               *gpu.Tensor // Qwen3/Gemma QK-norm; nil otherwise
-	postAttn, postFFN          *gpu.Tensor // Gemma sandwich norms; nil otherwise
+	postAttn, postFFN          *gpu.Tensor // Gemma/Muse Glimmer sandwich norms; nil otherwise
+	postNormEps                float64
 	noPE                       bool
 	window                     int
 	ropeTheta                  float64
@@ -41,6 +42,7 @@ type gpuLayer struct {
 	bq, bk, bv                 *gpu.Tensor
 	bQKV                       *gpu.Tensor // fused q|k|v bias, when the split aligns
 	qQKV                       gpuMat      // fused q|k|v projection; nil when split
+	qAttnGate                  gpuMat      // muse-glimmer: attention output gate
 	qq, qk, qv, qo, qGU, qDown gpuMat
 	kc, vc                     *gpu.Tensor // [nCtx, kvDim]
 	// The widths belong to the layer, not to the model: gemma4 alternates
@@ -195,13 +197,22 @@ func tryUp(g *gpu.Device, q *qmat) (gpuMat, error) {
 	if !gpuWidth(q) {
 		return nil, errNoGPUWidth
 	}
+	var (
+		m   gpuMat
+		err error
+	)
 	switch {
 	case q.q8 != nil:
-		return g.UploadQ8(q.q8)
+		m, err = g.UploadQ8(q.q8)
 	case q.iq != nil:
-		return g.UploadIQ(q.iq)
+		m, err = g.UploadIQ(q.iq)
+	default:
+		m, err = g.UploadQ4(q.q4)
 	}
-	return g.UploadQ4(q.q4)
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 // upLm uploads the lm_head, split into column slices when the whole
@@ -263,17 +274,68 @@ func upLm(g *gpu.Device, q *qmat) ([]gpuMat, []int, error) {
 	return parts, offs, nil
 }
 
+func (l *gpuLayer) free() {
+	freeT := func(t **gpu.Tensor) {
+		if *t != nil {
+			(*t).Free()
+			*t = nil
+		}
+	}
+	freeM := func(m *gpuMat) {
+		if *m != nil {
+			(*m).Free()
+			*m = nil
+		}
+	}
+	freeT(&l.ln1)
+	freeT(&l.ln2)
+	freeT(&l.qNorm)
+	freeT(&l.kNorm)
+	freeT(&l.postAttn)
+	freeT(&l.postFFN)
+	freeT(&l.bq)
+	freeT(&l.bk)
+	freeT(&l.bv)
+	freeT(&l.bQKV)
+	freeT(&l.vNorm)
+	freeT(&l.plePost)
+	if !l.kvShared {
+		freeT(&l.kc)
+		freeT(&l.vc)
+	} else {
+		l.kc, l.vc = nil, nil
+	}
+	freeM(&l.qQKV)
+	freeM(&l.qAttnGate)
+	freeM(&l.qq)
+	freeM(&l.qk)
+	freeM(&l.qv)
+	freeM(&l.qo)
+	freeM(&l.qGU)
+	freeM(&l.qDown)
+	freeM(&l.qPleGate)
+	freeM(&l.qPleProj)
+}
+
 // newGPUQwen uploads the model's transformer blocks to the GPU: the int8
 // weight twins, the norm weights and biases, and zeroed KV caches sized
-// for nCtx positions.
+// for nCtx positions. When device memory fills up before all layers are
+// uploaded, the remaining tail stays on the CPU.
 func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwen, error) {
-	vec := func(v []float32) *gpu.Tensor {
-		if v == nil { // llama: no attention biases
-			return nil
-		}
-		return must(g.Upload(&tensai.Tensor{Shape: []int{len(v)}, Data: v}))
+	return newGPUQwenCap(m, g, nCtx, len(m.blocks), logw, vlog)
+}
+
+func newGPUQwenCap(m *qwen, g *gpu.Device, nCtx, maxLayers int, logw, vlog io.Writer) (*gpuQwen, error) {
+	if maxLayers <= 0 || maxLayers > len(m.blocks) {
+		maxLayers = len(m.blocks)
 	}
-	gq := &gpuQwen{m: m, g: g, nCtx: nCtx, layers: make([]gpuLayer, len(m.blocks)), pleDim: m.cfg.PLEDim}
+	vec := func(v []float32) (*gpu.Tensor, error) {
+		if v == nil { // llama: no attention biases
+			return nil, nil
+		}
+		return g.Upload(&tensai.Tensor{Shape: []int{len(v)}, Data: v})
+	}
+	gq := &gpuQwen{m: m, g: g, nCtx: nCtx, layers: make([]gpuLayer, maxLayers), pleDim: m.cfg.PLEDim}
 	// A ones vector stands in for the weight gemma4's value norm does
 	// not have, so the ordinary per-head norm kernel can run it.
 	var vOnes *gpu.Tensor
@@ -282,36 +344,42 @@ func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwe
 		for i := range ones {
 			ones[i] = 1
 		}
-		vOnes = must(g.Upload(&tensai.Tensor{Shape: []int{len(ones)}, Data: ones}))
+		var err error
+		vOnes, err = g.Upload(&tensai.Tensor{Shape: []int{len(ones)}, Data: ones})
+		if err != nil {
+			return nil, err
+		}
 	}
 	// upSlice uploads a column range of a fused weight in whichever width
 	// it was quantized to; up uploads a whole one.
-	upSlice := func(q *qmat, lo, hi int) gpuMat {
+	upSlice := func(q *qmat, lo, hi int) (gpuMat, error) {
+		var (
+			m   gpuMat
+			err error
+		)
 		switch {
 		case q.q8 != nil:
-			return must(g.UploadQ8(sliceQ(q.q8, lo, hi)))
+			m, err = g.UploadQ8(sliceQ(q.q8, lo, hi))
 		case q.iq != nil:
-			return must(g.UploadIQ(sliceIQ(q.iq, lo, hi)))
+			m, err = g.UploadIQ(sliceIQ(q.iq, lo, hi))
+		default:
+			m, err = g.UploadQ4(sliceQ4(q.q4, lo, hi))
 		}
-		return must(g.UploadQ4(sliceQ4(q.q4, lo, hi)))
+		if err != nil {
+			return nil, err
+		}
+		return m, nil
 	}
-	up := func(q *qmat) gpuMat { return must(tryUp(g, q)) }
-	for i := range m.blocks {
+	up := func(q *qmat) (gpuMat, error) { return tryUp(g, q) }
+
+	uploadLayer := func(i int) (err error) {
 		b := &m.blocks[i]
-		if b.qQKV == nil || !gpuWidth(b.qQKV) {
-			return nil, fmt.Errorf("gpu decode needs quantized weights (run with -q8 or -q4)")
-		}
-		for _, q := range []*qmat{b.qQKV, b.qo, b.qGU, b.qDown} {
-			if q != nil && !gpuWidth(q) {
-				return nil, errNoGPUWidth
-			}
-		}
-		// A big model spends half a minute here; say how far along it is
-		// rather than leaving the terminal silent.
-		if i > 0 && i%8 == 0 {
-			fmt.Fprintf(vlog, "  uploaded %d/%d layers\n", i, len(m.blocks))
-		}
 		l := &gq.layers[i]
+		defer func() {
+			if err != nil {
+				l.free()
+			}
+		}()
 		l.noPE = b.noPE
 		l.window = b.window
 		l.ropeTheta = b.ropeTheta
@@ -327,7 +395,7 @@ func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwe
 		// device has shader-f16 and this layer's head grouping fits the
 		// f16 kernel; gemma4's two widths can land either way.
 		group := m.cfg.Heads / l.kvHeads
-		useF16 := g.HasF16() && group > 1 && group <= 8 && l.headSz <= 256
+		useF16 := g.HasF16() && ((group > 1 && group <= 8) || (group > 8 && group%8 == 0)) && l.headSz <= 256
 		// A view onto the fused result needs a 256-byte aligned offset,
 		// so both the q and the q|k boundary have to sit on 64 floats.
 		fuseQKV := hs%64 == 0 && kvDim%64 == 0
@@ -336,9 +404,33 @@ func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwe
 			// views that would carve k and v out never happen.
 			fuseQKV = true
 		}
-		l.ln1, l.ln2 = vec(b.ln1), vec(b.ln2)
-		l.qNorm, l.kNorm = vec(b.qNorm), vec(b.kNorm)
-		l.postAttn, l.postFFN = vec(b.postAttn), vec(b.postFFN)
+		if l.ln1, err = vec(b.ln1); err != nil {
+			return err
+		}
+		if l.ln2, err = vec(b.ln2); err != nil {
+			return err
+		}
+		if l.qNorm, err = vec(b.qNorm); err != nil {
+			return err
+		}
+		if l.kNorm, err = vec(b.kNorm); err != nil {
+			return err
+		}
+		if l.postAttn, err = vec(b.postAttn); err != nil {
+			return err
+		}
+		if l.postFFN, err = vec(b.postFFN); err != nil {
+			return err
+		}
+		l.postNormEps = b.postNormEps
+		if l.postNormEps == 0 {
+			l.postNormEps = m.cfg.RMSEps
+		}
+		if b.qAttnGate != nil {
+			if l.qAttnGate, err = up(b.qAttnGate); err != nil {
+				return err
+			}
+		}
 		// q, k, and v come out of one weight the loader already fused.
 		// Splitting it costs two extra dispatches over matrices narrow
 		// enough to leave the GPU idle -- measured on a Radeon 780M, the
@@ -347,15 +439,31 @@ func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwe
 		// that carve q, k, and v back out of the result are legal, and
 		// fall back to the split when they are not.
 		if fuseQKV {
-			l.qQKV = up(b.qQKV)
-			l.bQKV = vec(b.bQKV)
+			if l.qQKV, err = up(b.qQKV); err != nil {
+				return err
+			}
+			if l.bQKV, err = vec(b.bQKV); err != nil {
+				return err
+			}
 		} else {
-			l.bq = vec(vecRange(b.bQKV, 0, hs))
-			l.bk = vec(vecRange(b.bQKV, hs, hs+kvDim))
-			l.bv = vec(vecRange(b.bQKV, hs+kvDim, hs+2*kvDim))
-			l.qq = upSlice(b.qQKV, 0, hs)
-			l.qk = upSlice(b.qQKV, hs, hs+kvDim)
-			l.qv = upSlice(b.qQKV, hs+kvDim, hs+2*kvDim)
+			if l.bq, err = vec(vecRange(b.bQKV, 0, hs)); err != nil {
+				return err
+			}
+			if l.bk, err = vec(vecRange(b.bQKV, hs, hs+kvDim)); err != nil {
+				return err
+			}
+			if l.bv, err = vec(vecRange(b.bQKV, hs+kvDim, hs+2*kvDim)); err != nil {
+				return err
+			}
+			if l.qq, err = upSlice(b.qQKV, 0, hs); err != nil {
+				return err
+			}
+			if l.qk, err = upSlice(b.qQKV, hs, hs+kvDim); err != nil {
+				return err
+			}
+			if l.qv, err = upSlice(b.qQKV, hs+kvDim, hs+2*kvDim); err != nil {
+				return err
+			}
 		}
 		if b.unitQK {
 			// The kernel divides by the square root of the head width;
@@ -365,20 +473,35 @@ func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwe
 			l.qScale = float32(math.Sqrt(float64(l.headSz)))
 		}
 		if b.vNorm {
-			l.vNorm = must(vOnes.View(0, 1, l.headSz))
+			if l.vNorm, err = vOnes.View(0, 1, l.headSz); err != nil {
+				return err
+			}
 		}
 		if len(b.outScale) > 0 {
 			l.outScale = b.outScale[0]
 		}
 		if b.qPleGate != nil && b.qPleProj != nil {
-			l.qPleGate, l.qPleProj = up(b.qPleGate), up(b.qPleProj)
-			l.plePost = vec(b.plePost)
+			if l.qPleGate, err = up(b.qPleGate); err != nil {
+				return err
+			}
+			if l.qPleProj, err = up(b.qPleProj); err != nil {
+				return err
+			}
+			if l.plePost, err = vec(b.plePost); err != nil {
+				return err
+			}
 		}
-		l.qo = up(b.qo)
+		if l.qo, err = up(b.qo); err != nil {
+			return err
+		}
 		// gate and up stay one fused weight: one dispatch projects both,
 		// and glu_split joins the halves.
-		l.qGU = up(b.qGU)
-		l.qDown = up(b.qDown)
+		if l.qGU, err = up(b.qGU); err != nil {
+			return err
+		}
+		if l.qDown, err = up(b.qDown); err != nil {
+			return err
+		}
 		switch {
 		case l.kvShared:
 			// This layer writes no keys or values: it attends against
@@ -386,11 +509,75 @@ func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwe
 			src := &gq.layers[l.kvFrom]
 			l.kc, l.vc = src.kc, src.vc
 		case useF16:
-			l.kc = must(g.NewF16Tensor(nCtx, kvDim))
-			l.vc = must(g.NewF16Tensor(nCtx, kvDim))
+			if l.kc, err = g.NewF16Tensor(nCtx, kvDim); err != nil {
+				return err
+			}
+			if l.vc, err = g.NewF16Tensor(nCtx, kvDim); err != nil {
+				return err
+			}
 		default:
-			l.kc = must(g.NewZeroTensor(nCtx, kvDim))
-			l.vc = must(g.NewZeroTensor(nCtx, kvDim))
+			if l.kc, err = g.NewZeroTensor(nCtx, kvDim); err != nil {
+				return err
+			}
+			if l.vc, err = g.NewZeroTensor(nCtx, kvDim); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	partial := false
+	for i := 0; i < maxLayers; i++ {
+		b := &m.blocks[i]
+		if b.qQKV == nil || !gpuWidth(b.qQKV) {
+			return nil, fmt.Errorf("gpu decode needs quantized weights (run with -q8 or -q4)")
+		}
+		for _, q := range []*qmat{b.qQKV, b.qAttnGate, b.qo, b.qGU, b.qDown} {
+			if q != nil && !gpuWidth(q) {
+				return nil, errNoGPUWidth
+			}
+		}
+		// Flush staging writes every few layers so uploading a 30B model
+		// does not accumulate gigabytes of pending QueueWriteBuffer
+		// copies before the first submit.
+		if i > 0 && i%4 == 0 {
+			if err := g.Sync(); err != nil {
+				return nil, fmt.Errorf("layer %d upload: %w", i, err)
+			}
+		}
+		// A big model spends half a minute here; say how far along it is
+		// rather than leaving the terminal silent.
+		if i > 0 && i%8 == 0 {
+			fmt.Fprintf(vlog, "  uploaded %d/%d layers\n", i, len(m.blocks))
+		}
+		if err := uploadLayer(i); err != nil {
+			if i == 0 || errors.Is(err, errNoGPUWidth) {
+				return nil, err
+			}
+			// Keep at least one layer of headroom on the device for
+			// prefill/decode activation scratch and uniform buffers.
+			keep := i
+			if keep > 1 {
+				keep--
+				gq.layers[keep].free()
+			}
+			// Never split a shared-KV dependency across GPU and CPU.
+			for k := keep; k < len(m.blocks); k++ {
+				if m.blocks[k].kvShared && m.blocks[k].kvFrom < keep {
+					for j := m.blocks[k].kvFrom; j < keep; j++ {
+						gq.layers[j].free()
+					}
+					keep = m.blocks[k].kvFrom
+				}
+			}
+			if keep == 0 {
+				return nil, err
+			}
+			gq.layers = gq.layers[:keep]
+			partial = true
+			fmt.Fprintf(logw, "gpu memory full: %d/%d layers on gpu, remaining %d on cpu\n",
+				keep, len(m.blocks), len(m.blocks)-keep)
+			break
 		}
 	}
 	// The lm_head is the single biggest weight in a small model — for
@@ -399,16 +586,36 @@ func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwe
 	// buy. Upload it when it fits, and keep the final norm next to it so
 	// the whole token, logits included, stays one submission. Devices
 	// with a smaller storage limit just miss out and keep the CPU path.
-	if q := m.qLmT; q != nil {
-		if parts, offs, err := upLm(g, q); err != nil {
-			fmt.Fprintf(logw, "lm_head stays on the cpu: %v\n", err)
-		} else {
-			gq.lmHead, gq.lmOff = parts, offs
-			gq.gNorm = vec(m.normW)
-			if len(parts) > 1 {
-				gq.lmLogits = must(g.Upload(tensai.NewTensor(1, m.cfg.Vocab)))
+	if !partial && len(gq.layers) == len(m.blocks) {
+		if q := m.qLmT; q != nil {
+			if parts, offs, err := upLm(g, q); err != nil {
+				fmt.Fprintf(logw, "lm_head stays on the cpu: %v\n", err)
+			} else if gn, err := vec(m.normW); err != nil {
+				for _, p := range parts {
+					p.Free()
+				}
+				fmt.Fprintf(logw, "lm_head stays on the cpu: %v\n", err)
+			} else {
+				var logits *gpu.Tensor
+				if len(parts) > 1 {
+					logits, err = g.Upload(tensai.NewTensor(1, m.cfg.Vocab))
+				}
+				if err != nil {
+					gn.Free()
+					for _, p := range parts {
+						p.Free()
+					}
+					fmt.Fprintf(logw, "lm_head stays on the cpu: %v\n", err)
+				} else {
+					gq.lmHead, gq.lmOff = parts, offs
+					gq.gNorm = gn
+					gq.lmLogits = logits
+				}
 			}
 		}
+	}
+	if err := g.Sync(); err != nil {
+		return nil, fmt.Errorf("weight upload: %w", err)
 	}
 	// Warm every kernel the decode and both prefill batch sizes touch:
 	// drivers like dozen compile a pipeline's GPU code at first dispatch,
@@ -419,6 +626,9 @@ func newGPUQwen(m *qwen, g *gpu.Device, nCtx int, logw, vlog io.Writer) (*gpuQwe
 	gq.prefill(warm[:4], 33)
 	gq.step(0, 37)
 	gq.gpuLen = 0
+	if len(gq.layers) < len(m.blocks) {
+		m.reset()
+	}
 	return gq, nil
 }
 
@@ -481,6 +691,9 @@ func (gq *gpuQwen) prefill(tokens []int, startPos int) []float32 {
 	// no single submission runs long enough for the OS's GPU watchdog
 	// (Windows TDR behind dozen) to declare the device lost.
 	chunk := 512
+	if gq.m.cfg.HiddenSize >= 4096 {
+		chunk = 32
+	}
 	if lim := gq.g.StorageLimit(); lim > 0 {
 		w := gq.m.cfg.Intermediate
 		if gq.m.cfg.MoeFF > w {
@@ -549,7 +762,11 @@ func (gq *gpuQwen) prefillChunk(tokens []int, startPos int) []float32 {
 
 	flat := &tensai.Tensor{Shape: []int{n, hs}, Data: make([]float32, n*hs)}
 	for t, tk := range tokens {
-		m.embedRow(tk, flat.Data[t*hs:(t+1)*hs])
+		row := flat.Data[t*hs : (t+1)*hs]
+		m.embedRow(tk, row)
+		if cfg.EmbedNorm {
+			rmsnormInto(row, row, nil, cfg.RMSEps)
+		}
 	}
 	if s := m.embedScale(); s != 0 {
 		for i := range flat.Data {
@@ -566,10 +783,28 @@ func (gq *gpuQwen) prefillChunk(tokens []int, startPos int) []float32 {
 	if err := gq.g.BeginBatch(); err != nil {
 		panic(err)
 	}
+	// Cut submissions every few layers so a deep model's prefill stays
+	// well under Windows' 2-second GPU watchdog (TDR).
+	flushEvery := 8
+	if hs >= 4096 {
+		flushEvery = 2
+	}
 	for i := range gq.layers {
+		if i > 0 && i%flushEvery == 0 {
+			if err := gq.g.Flush(); err != nil {
+				panic(err)
+			}
+			if err := gq.g.BeginBatch(); err != nil {
+				panic(err)
+			}
+		}
 		l := &gq.layers[i]
 		a := must(x.RMSNorm(l.ln1, cfg.RMSEps))
 		q, k, v := gq.qkvRows(l, a)
+		var attnGate *gpu.Tensor
+		if l.qAttnGate != nil {
+			attnGate = must(l.qAttnGate.MatMul(a))
+		}
 		a.Free()
 		if l.qNorm != nil {
 			nq := must(q.RMSNormEach(l.qNorm, cfg.RMSEps))
@@ -617,6 +852,12 @@ func (gq *gpuQwen) prefillChunk(tokens []int, startPos int) []float32 {
 		}
 		attn := must(q.GroupedCausalAttention(l.kc, l.vc, cfg.Heads, l.kvHeads, startPos+n, l.window))
 		q.Free()
+		if attnGate != nil {
+			if err := attn.MulSigmoid(attnGate); err != nil {
+				panic(err)
+			}
+			attnGate.Free()
+		}
 		// The residual add rides the projection's epilogue unless a
 		// sandwich norm (Gemma) has to run in between.
 		if l.postAttn == nil {
@@ -625,7 +866,7 @@ func (gq *gpuQwen) prefillChunk(tokens []int, startPos int) []float32 {
 		} else {
 			proj := must(l.qo.MatMul(attn))
 			attn.Free()
-			np := must(proj.RMSNorm(l.postAttn, cfg.RMSEps))
+			np := must(proj.RMSNorm(l.postAttn, l.postNormEps))
 			proj.Free()
 			proj = np
 			if err := x.Add(proj); err != nil {
@@ -645,7 +886,7 @@ func (gq *gpuQwen) prefillChunk(tokens []int, startPos int) []float32 {
 		} else {
 			down := must(l.qDown.MatMul(gate))
 			gate.Free()
-			nd := must(down.RMSNorm(l.postFFN, cfg.RMSEps))
+			nd := must(down.RMSNorm(l.postFFN, l.postNormEps))
 			down.Free()
 			down = nd
 			if err := x.Add(down); err != nil {
@@ -663,6 +904,20 @@ func (gq *gpuQwen) prefillChunk(tokens []int, startPos int) []float32 {
 		}
 	}
 	gq.gpuLen = startPos + n
+	if len(gq.layers) < len(m.blocks) {
+		cur := must(x.Download())
+		var cpuPE *tensai.Matrix
+		if m.ple != nil {
+			var err error
+			if cpuPE, err = m.pleInputs(tokens, &tensai.Matrix{Rows: n, Cols: hs, Data: flat.Data}); err != nil {
+				panic(err.Error())
+			}
+		}
+		out := m.forwardBlocks(&tensai.Matrix{Rows: n, Cols: hs, Data: cur.Data}, cpuPE, len(gq.layers), startPos)
+		a := make([]float32, hs)
+		m.rmsnorm(a, out.Data[(n-1)*hs:n*hs], m.normW)
+		return m.capLogits(mv(a, m.lmT, m.qLmT, nil))
+	}
 	// Only the final position's hidden state comes back; the download
 	// flushes the batch.
 	last := must(x.DownloadRange((n-1)*hs, hs))
@@ -680,6 +935,9 @@ func (gq *gpuQwen) step(token, pos int) []float32 {
 	hs := cfg.HiddenSize
 	row := make([]float32, hs)
 	m.embedRow(token, row)
+	if cfg.EmbedNorm {
+		rmsnormInto(row, row, nil, cfg.RMSEps)
+	}
 	var pe *gpu.Tensor
 	if s := m.embedScale(); s != 0 {
 		for i := range row {
@@ -697,12 +955,16 @@ func (gq *gpuQwen) step(token, pos int) []float32 {
 	if err := gq.g.BeginBatch(); err != nil {
 		panic(err)
 	}
+	stepEvery := 6
+	if hs >= 4096 {
+		stepEvery = 4
+	}
 	for i := range gq.layers {
 		// A whole token is ~3ms of host-side encoding, serial with the
-		// device under one submission. Cutting every eight layers lets
+		// device under one submission. Cutting every few layers lets
 		// the device chew the early layers while the host encodes the
 		// late ones; a submission boundary costs ~0.24ms against it.
-		if i > 0 && i%6 == 0 {
+		if i > 0 && i%stepEvery == 0 {
 			if err := gq.g.Flush(); err != nil {
 				panic(err)
 			}
@@ -712,6 +974,10 @@ func (gq *gpuQwen) step(token, pos int) []float32 {
 		}
 		l := &gq.layers[i]
 		q, k, v, qkvOwner := gq.qkv(l, x, l.ln1, cfg.RMSEps)
+		var attnGate *gpu.Tensor
+		if l.qAttnGate != nil {
+			attnGate = must(l.qAttnGate.MatMulRMSNorm(x, l.ln1, cfg.RMSEps, nil, nil))
+		}
 		if l.qNorm != nil {
 			nq := must(q.RMSNormEach(l.qNorm, cfg.RMSEps))
 			q.Free()
@@ -790,7 +1056,7 @@ func (gq *gpuQwen) step(token, pos int) []float32 {
 		// projection, whose prologue folds the softmax combine — one
 		// dependent dispatch fewer than reducing into a row first.
 		attnFused := false
-		if qo8, ok := l.qo.(*gpu.QMatrix); ok && l.postAttn == nil {
+		if qo8, ok := l.qo.(*gpu.QMatrix); ok && l.postAttn == nil && l.qAttnGate == nil {
 			if scr, slabs, err := q.GroupedCausalAttentionParts(l.kc, l.vc, cfg.Heads, l.kvHeads, pos+1, l.window); err != nil {
 				panic(err)
 			} else if scr != nil {
@@ -801,6 +1067,12 @@ func (gq *gpuQwen) step(token, pos int) []float32 {
 		}
 		if !attnFused {
 			attn := must(q.GroupedCausalAttention(l.kc, l.vc, cfg.Heads, l.kvHeads, pos+1, l.window))
+			if attnGate != nil {
+				if err := attn.MulSigmoid(attnGate); err != nil {
+					panic(err)
+				}
+				attnGate.Free()
+			}
 			// The residual add rides the projection's epilogue unless a
 			// sandwich norm (Gemma) has to run in between.
 			if l.postAttn == nil {
@@ -809,7 +1081,7 @@ func (gq *gpuQwen) step(token, pos int) []float32 {
 			} else {
 				proj := must(l.qo.MatMul(attn))
 				attn.Free()
-				np := must(proj.RMSNorm(l.postAttn, cfg.RMSEps))
+				np := must(proj.RMSNorm(l.postAttn, l.postNormEps))
 				proj.Free()
 				proj = np
 				if err := x.Add(proj); err != nil {
@@ -832,7 +1104,7 @@ func (gq *gpuQwen) step(token, pos int) []float32 {
 		} else {
 			down := must(l.qDown.MatMul(gate))
 			gate.Free()
-			nd := must(down.RMSNorm(l.postFFN, cfg.RMSEps))
+			nd := must(down.RMSNorm(l.postFFN, l.postNormEps))
 			down.Free()
 			down = nd
 			if err := x.Add(down); err != nil {
@@ -848,6 +1120,18 @@ func (gq *gpuQwen) step(token, pos int) []float32 {
 				panic(err)
 			}
 		}
+	}
+	if len(gq.layers) < len(m.blocks) {
+		xt := must(x.Download())
+		var cpuPE []float32
+		if m.ple != nil {
+			peM, err := m.pleInputs([]int{token}, &tensai.Matrix{Rows: 1, Cols: hs, Data: row})
+			if err != nil {
+				panic(err.Error())
+			}
+			cpuPE = peM.Data
+		}
+		return m.stepBlocks(xt.Data, cpuPE, len(gq.layers), pos)
 	}
 	// With the lm_head resident the norm and the vocabulary projection
 	// ride the same submission, and the one readback is the logits

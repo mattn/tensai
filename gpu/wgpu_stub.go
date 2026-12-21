@@ -204,6 +204,9 @@ func (q *Tensor) GroupedCausalAttention(k, v *Tensor, heads, kvHeads, seqKV, win
 // GeluMul always fails in builds without the wgpu tag.
 func (t *Tensor) GeluMul(o *Tensor) error { return errNoWGPU }
 
+// MulSigmoid always fails in builds without the wgpu tag.
+func (t *Tensor) MulSigmoid(o *Tensor) error { return errNoWGPU }
+
 // QMatrix is a Device-resident int8 weight matrix. This build has it
 // disabled; build with -tags wgpu or -tags wgpu24 to enable it.
 type QMatrix struct{}
@@ -246,6 +249,9 @@ func (g *Device) BeginBatch() error { return errNoWGPU }
 
 // Flush is a no-op in builds without the wgpu tag.
 func (g *Device) Flush() error { return nil }
+
+// Sync is a no-op in builds without the wgpu tag.
+func (g *Device) Sync() error { return nil }
 
 // DownloadRange always fails in builds without the wgpu tag.
 func (t *Tensor) DownloadRange(off, n int) (*tensai.Tensor, error) { return nil, errNoWGPU }

@@ -130,6 +130,9 @@ type jsonFile struct {
 		// piece covers fall back to byte tokens.
 		UnkID        *int `json:"unk_id"`
 		ByteFallback bool `json:"byte_fallback"`
+		// BPE's: encode a pre-token whole when it is in the vocab,
+		// before applying merges (tiktoken-style models like Muse Glimmer).
+		IgnoreMerges bool `json:"ignore_merges"`
 	} `json:"model"`
 }
 
@@ -250,6 +253,7 @@ func Parse(raw []byte) (*Tokenizer, error) {
 	if err != nil {
 		return nil, err
 	}
+	t.ignoreMerges = f.Model.IgnoreMerges
 	if err := t.parseMerges(f.Model.Merges); err != nil {
 		return nil, err
 	}

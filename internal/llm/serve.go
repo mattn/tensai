@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -284,9 +285,11 @@ func render(tm tmpl, msgs []chatMessage, defaultSystem string, tools []toolDef) 
 	var b strings.Builder
 	b.WriteString(tm.bos)
 	system := defaultSystem
+	callerSystem := false
 	rest := msgs
 	if len(msgs) > 0 && msgs[0].Role == "system" {
 		system = msgs[0].Content
+		callerSystem = true
 		rest = msgs[1:]
 	}
 	hermes := tm.toolCalls == "hermes" && len(tools) > 0
@@ -295,6 +298,7 @@ func render(tm tmpl, msgs []chatMessage, defaultSystem string, tools []toolDef) 
 	// its own, and keeps a call and the result answering it inside one
 	// model turn rather than passing the result back as a user turn.
 	gemma4 := tm.toolCalls == "gemma4" && len(tools) > 0
+	muse := tm.toolCalls == "muse"
 	// Where the signatures go is part of the convention: Hermes appends
 	// them to whatever system text the caller sent, Qwen3.5 leads with
 	// them and appends the caller's text after.
@@ -310,6 +314,19 @@ func render(tm tmpl, msgs []chatMessage, defaultSystem string, tools []toolDef) 
 	}
 	if gemma4 {
 		system += gemma4ToolPreamble(tools)
+	}
+	if muse {
+		think := strings.Contains(defaultSystem, "Reasoning strength: 256.")
+		switch {
+		case len(tools) > 0:
+			inst := ""
+			if callerSystem {
+				inst = system
+			}
+			system = museGlimmerSystem("", time.Now(), inst, tools, think)
+		case callerSystem && system != "" && !strings.Contains(system, "# Valid recipients:"):
+			system = museGlimmerSystem("", time.Now(), system, nil, think)
+		}
 	}
 	offered := hermes || qwenXML
 	// An empty system prompt means no system turn, not an empty one.
@@ -339,6 +356,9 @@ func render(tm tmpl, msgs []chatMessage, defaultSystem string, tools []toolDef) 
 			inTools = false
 		}
 		switch {
+		case m.Role == "tool" && muse:
+			b.WriteString(museToolResponse(gemma4ToolName(rest[:i], m), m.Content))
+			first = false
 		case m.Role == "tool" && gemma4:
 			// The result belongs to the model turn that called for it,
 			// which is still open.
@@ -368,6 +388,24 @@ func render(tm tmpl, msgs []chatMessage, defaultSystem string, tools []toolDef) 
 			// client that echoes a whole turn back does not get to teach
 			// it that thinking belongs in the answer.
 			_, text := tm.split(m.Content)
+			if muse {
+				if len(m.ToolCalls) > 0 {
+					if text != "" {
+						b.WriteString(tm.asstOpen + " to=commentary<|message|>" + museEsc(text) + "<|eom|>")
+					}
+					for j, c := range m.ToolCalls {
+						endTok := "<|eom|>"
+						if j == len(m.ToolCalls)-1 {
+							endTok = tm.asstClose
+						}
+						b.WriteString(tm.asstOpen + " to=" + museEscHeader(c.Function.Name) +
+							"<|message|>" + museCall(c.Function.Name, c.Function.Arguments) + endTok)
+					}
+				} else {
+					b.WriteString(tm.asstOpen + " to=user<|message|>" + museEsc(text) + tm.asstClose)
+				}
+				continue
+			}
 			b.WriteString(tm.asstOpen)
 			if i > lastQuery {
 				b.WriteString(tm.asstPrefill)
@@ -414,6 +452,9 @@ func render(tm tmpl, msgs []chatMessage, defaultSystem string, tools []toolDef) 
 			if tm.foldSystem && first && system != "" {
 				text = system + "\n\n" + text
 			}
+			if muse {
+				text = museEsc(text)
+			}
 			first = false
 			b.WriteString(tm.userOpen + text + tm.closeUser(text))
 		}
@@ -442,8 +483,11 @@ func render(tm tmpl, msgs []chatMessage, defaultSystem string, tools []toolDef) 
 // writes a call in when it forgets the convention (parseLooseToolCalls
 // rescues those at the end of the turn).
 func callMarkers(conv string) []string {
-	if conv == "gemma4" {
+	switch conv {
+	case "gemma4":
 		return []string{"<|tool_call>", "```json"}
+	case "muse":
+		return []string{"<atem:function_calls>"}
 	}
 	return []string{"<tool_call>", "```json"}
 }
@@ -747,30 +791,31 @@ func paramTypes(tools []toolDef, name string) map[string]string {
 }
 
 type server struct {
-	mu      sync.Mutex // one request drives the model at a time
-	apiKey  string     // "" leaves /v1 open
-	engine  *Engine    // for the endpoints that score rather than generate
-	model   *qwen
-	draft   *qwen
-	df      *dflash2 // a DFlash2 draft on the GPU, which prefill and step already feed
-	specK   int
-	tok     tokenizerIface
-	system  string
-	nCtx    int
-	temp    float64
-	topP    float64
-	penalty penalty
-	imEnd   int
-	eot     int
-	tm      tmpl
-	cache   promptCache
-	prefill func([]int, int) []float32
-	step    func(int, int) []float32
-	reset   func()
-	vlog    io.Writer
-	audio   *audioStore  // nil for a model that cannot hear
-	audioID int          // the audio placeholder's token id
-	embed   *EmbedServer // nil without an embedding model
+	mu        sync.Mutex // one request drives the model at a time
+	apiKey    string     // "" leaves /v1 open
+	engine    *Engine    // for the endpoints that score rather than generate
+	modelName string     // reported by /v1/models and responses; defaults to "tensai"
+	model     *qwen
+	draft     *qwen
+	df        *dflash2 // a DFlash2 draft on the GPU, which prefill and step already feed
+	specK     int
+	tok       tokenizerIface
+	system    string
+	nCtx      int
+	temp      float64
+	topP      float64
+	penalty   penalty
+	imEnd     int
+	eot       int
+	tm        tmpl
+	cache     promptCache
+	prefill   func([]int, int) []float32
+	step      func(int, int) []float32
+	reset     func()
+	vlog      io.Writer
+	audio     *audioStore  // nil for a model that cannot hear
+	audioID   int          // the audio placeholder's token id
+	embed     *EmbedServer // nil without an embedding model
 }
 
 // decodeNext renders the last of the generated ids for the stream.
@@ -812,8 +857,28 @@ func (s *server) auth(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *server) name() string {
+	if s.modelName != "" {
+		return s.modelName
+	}
+	return "tensai"
+}
+
 //go:embed webui.html
 var webUI []byte
+
+// listenURL formats a listen address as a clickable http:// URL for the
+// startup log, filling in localhost when only a port (":8080") was given.
+func listenURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "http://" + addr
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
 
 func (s *server) listen(addr string) error {
 	mux := http.NewServeMux()
@@ -830,7 +895,7 @@ func (s *server) listen(addr string) error {
 			w.Write(webUI)
 		})
 		routes = append(routes, "/v1/chat/completions", "/v1/systemone")
-		models = append(models, "tensai")
+		models = append(models, s.name())
 	}
 	if s.embed != nil {
 		mux.HandleFunc("/v1/embeddings", s.auth(s.embeddings))
@@ -844,7 +909,7 @@ func (s *server) listen(addr string) error {
 		}
 		writeJSON(w, map[string]any{"object": "list", "data": data})
 	}))
-	fmt.Printf("listening on %s (POST %s)\n", addr, strings.Join(routes, ", "))
+	fmt.Printf("listening on %s (POST %s)\n", listenURL(addr), strings.Join(routes, ", "))
 	return http.ListenAndServe(addr, mux)
 }
 
@@ -1039,7 +1104,7 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		send = func(field, piece string) {
 			chunk := map[string]any{
 				"id": id, "object": "chat.completion.chunk", "created": created,
-				"model": "tensai",
+				"model": s.name(),
 				"choices": []map[string]any{{
 					"index": 0, "delta": map[string]any{field: piece},
 				}},
@@ -1135,6 +1200,34 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				headerSeen = true
+			}
+			if s.tm.toolCalls == "muse" && reasonState == 1 && len(tools) > 0 {
+				// After to=self, Muse Glimmer may route to a tool or
+				// commentary instead of to=user; stop reasoning at <|eom|>
+				// once the recipient header following it is known.
+				if i := strings.Index(text, "<|eom|>"); i >= 0 {
+					after := text[i+len("<|eom|>"):]
+					if j := strings.Index(after, "<|message|>"); j >= 0 {
+						flushReason(text[:i])
+						hdr := strings.TrimSpace(strings.TrimPrefix(after[:j], "<|start|>assistant"))
+						rec := strings.TrimSpace(strings.TrimPrefix(hdr, "to="))
+						rest := after[j+len("<|message|>"):]
+						reasonHeld.Reset()
+						reasonState = 2
+						if rec == "user" || rec == "commentary" {
+							answer(rest, final)
+						} else {
+							sawCall = true
+						}
+						return
+					}
+					if !final {
+						flushReason(text[:i])
+						reasonHeld.Reset()
+						reasonHeld.WriteString(text[i:])
+						return
+					}
+				}
 			}
 			marker := s.tm.reasonOpen
 			if reasonState == 1 {
@@ -1349,6 +1442,8 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if s.tm.toolCalls == "qwen3xml" {
 			content, calls = parseXMLToolCalls(content, tools)
+		} else if s.tm.toolCalls == "muse" {
+			content, calls = parseMuseToolCalls(content, tools)
 		} else {
 			content, calls = parseToolCalls(content)
 		}
@@ -1374,7 +1469,7 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		for _, c := range calls {
 			chunk := map[string]any{
 				"id": id, "object": "chat.completion.chunk", "created": created,
-				"model": "tensai",
+				"model": s.name(),
 				"choices": []map[string]any{{
 					"index": 0,
 					"delta": map[string]any{"tool_calls": []toolCall{c}},
@@ -1385,7 +1480,7 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		final := map[string]any{
 			"id": id, "object": "chat.completion.chunk", "created": created,
-			"model": "tensai",
+			"model": s.name(),
 			"choices": []map[string]any{{
 				"index": 0, "delta": map[string]any{}, "finish_reason": finish,
 			}},
@@ -1412,7 +1507,7 @@ func (s *server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]any{
 		"id": id, "object": "chat.completion", "created": created,
-		"model": "tensai",
+		"model": s.name(),
 		"choices": []map[string]any{{
 			"index":         0,
 			"message":       msg,

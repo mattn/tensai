@@ -1319,3 +1319,123 @@ func TestGPUMatMulTN(t *testing.T) {
 		t.Fatal("expected shape mismatch error")
 	}
 }
+
+func TestGPUMulSigmoid(t *testing.T) {
+	g := openTestGPU(t)
+	defer g.Close()
+
+	rng := rand.New(rand.NewPCG(91, 0))
+	a := randTensor(rng, 33, 4096)
+	b := randTensor(rng, 33, 4096)
+	want := make([]float32, len(a.Data))
+	for i := range want {
+		want[i] = float32(float64(a.Data[i]) / (1 + math.Exp(-float64(b.Data[i]))))
+	}
+	ga, err := g.Upload(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ga.Free()
+	gb, err := g.Upload(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gb.Free()
+	if err := g.BeginBatch(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ga.MulSigmoid(gb); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ga.Download()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range want {
+		if diff := math.Abs(float64(got.Data[i] - want[i])); diff > 1e-5 {
+			t.Fatalf("element %d: got %v want %v", i, got.Data[i], want[i])
+		}
+	}
+}
+
+func TestGPUGroupedCausalAttention16xF16(t *testing.T) {
+	g := openTestGPU(t)
+	defer g.Close()
+	if !g.HasF16() {
+		t.Skip("device has no shader-f16")
+	}
+	const heads, kvHeads, dh = 32, 2, 128
+	d, kvDim := heads*dh, kvHeads*dh
+	rng := rand.New(rand.NewPCG(97, 0))
+	for _, tc := range []struct {
+		name     string
+		seq, nkv int
+		window   int
+	}{
+		{"prefill-swa", 7, 19, 8},
+		{"decode-split", 1, 300, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := randTensor(rng, tc.seq, d)
+			k := randTensor(rng, tc.nkv, kvDim)
+			v := randTensor(rng, tc.nkv, kvDim)
+			gq, err := g.Upload(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gq.Free()
+			gk32, err := g.Upload(k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gk32.Free()
+			gv32, err := g.Upload(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gv32.Free()
+			gk16, err := g.NewF16Tensor(tc.nkv, kvDim)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gk16.Free()
+			gv16, err := g.NewF16Tensor(tc.nkv, kvDim)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gv16.Free()
+			if err := gk32.CopyRowsInto(gk16, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := gv32.CopyRowsInto(gv16, 0); err != nil {
+				t.Fatal(err)
+			}
+			out32T, err := gq.GroupedCausalAttention(gk32, gv32, heads, kvHeads, tc.nkv, tc.window)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer out32T.Free()
+			out16T, err := gq.GroupedCausalAttention(gk16, gv16, heads, kvHeads, tc.nkv, tc.window)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer out16T.Free()
+			want, err := out32T.Download()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := out16T.Download()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range want.Data {
+				if diff := math.Abs(float64(got.Data[i] - want.Data[i])); diff > 2e-3 {
+					t.Fatalf("elem %d: f16=%v f32=%v", i, got.Data[i], want.Data[i])
+				}
+			}
+		})
+	}
+}
