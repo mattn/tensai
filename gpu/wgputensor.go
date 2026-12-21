@@ -2910,24 +2910,24 @@ func (g *Device) IntDot() bool { return g.hasIntDot }
 // per kernel entry point. It is embedded in each binding generation's Device
 // struct.
 type gpuPipelines struct {
-	matmul, matmulT, matmulS, matmulTS             uintptr
-	matmulTN, matmulTNS                            uintptr
-	layMatmulTN, layMatmulTNS                      uintptr
-	binOp, actFwd, actBwd, sumCols, adamStep       uintptr
-	layBinOp, layActFwd, layActBwd                 uintptr
-	laySumCols, layAdamStep                        uintptr
-	matmulL, matmulLT, matmulLTN                   uintptr
-	matmulV4, matmulV4T, matmulV4TN                uintptr
-	layMatmulV4, layMatmulV4T, layMatmulV4TN       uintptr
-	layMatmulL, layMatmulLT, layMatmulLTN          uintptr
-	lnFwd, lnXhat, lnBwd, softmaxBwd, permute      uintptr
-	embedGather, embedScatter                      uintptr
-	layEmbedGather, layEmbedScatter                uintptr
-	layLnFwd, layLnXhat, layLnBwd                  uintptr
-	laySoftmaxBwd, layPermute                      uintptr
-	scale, softmax, attn, qmatmul                  uintptr
-	rmsnorm, rope, addIP, siluMulIP, q4matmul      uintptr
-	q4matmulT, layQ4matmulT                        uintptr
+	matmul, matmulT, matmulS, matmulTS                 uintptr
+	matmulTN, matmulTNS                                uintptr
+	layMatmulTN, layMatmulTNS                          uintptr
+	binOp, actFwd, actBwd, sumCols, adamStep           uintptr
+	layBinOp, layActFwd, layActBwd                     uintptr
+	laySumCols, layAdamStep                            uintptr
+	matmulL, matmulLT, matmulLTN                       uintptr
+	matmulV4, matmulV4T, matmulV4TN                    uintptr
+	layMatmulV4, layMatmulV4T, layMatmulV4TN           uintptr
+	layMatmulL, layMatmulLT, layMatmulLTN              uintptr
+	lnFwd, lnXhat, lnBwd, softmaxBwd, permute          uintptr
+	embedGather, embedScatter                          uintptr
+	layEmbedGather, layEmbedScatter                    uintptr
+	layLnFwd, layLnXhat, layLnBwd                      uintptr
+	laySoftmaxBwd, layPermute                          uintptr
+	scale, softmax, attn, qmatmul                      uintptr
+	rmsnorm, rope, addIP, siluMulIP, q4matmul          uintptr
+	q4matmulT, layQ4matmulT                            uintptr
 	geluMulIP, mulSigmoidIP, qmatmulB, attnG, qmatmulT uintptr
 	qacts, qmatmulI, attnF16, rowsToF16                uintptr
 	attnSplit, attnReduce, ropeCache                   uintptr
@@ -2939,10 +2939,10 @@ type gpuPipelines struct {
 	layRmsnorm, layRope, layAddIP, laySiluMulIP        uintptr
 	layQ4matmul, layGeluMulIP, layMulSigmoidIP         uintptr
 	layQmatmulB                                        uintptr
-	layAttnG, layQmatmulT, layQacts, layQmatmulI   uintptr
-	layAttnF16, layRowsToF16                       uintptr
-	qmatmulSK, qmatmulSKR, layQmatmulSK            uintptr
-	layQmatmulSKR                                  uintptr
+	layAttnG, layQmatmulT, layQacts, layQmatmulI       uintptr
+	layAttnF16, layRowsToF16                           uintptr
+	qmatmulSK, qmatmulSKR, layQmatmulSK                uintptr
+	layQmatmulSKR                                      uintptr
 	// The i-quant kernels, one per type, built as UploadIQ first meets
 	// the type, and the codebook tables they share (see wgpu_iq.go).
 	iqPipes map[uint32]iqPipe

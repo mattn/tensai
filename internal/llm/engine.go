@@ -2155,10 +2155,10 @@ func templateFor(modelType string, think bool) tmpl {
 		// route private reasoning to=self followed by <|eom|> and the reply
 		// to=user followed by <|eot|>; tool calls use ATEM XML blocks.
 		return tmpl{
-			bos:         "<|begin_of_text|>",
-			sysOpen:     "<|start|>system<|message|>", sysClose: "<|eot|>",
-			userOpen:    "<|start|>user<|message|>", userClose: "<|eot|>",
-			asstOpen:    "<|start|>assistant", asstClose: "<|eot|>",
+			bos:     "<|begin_of_text|>",
+			sysOpen: "<|start|>system<|message|>", sysClose: "<|eot|>",
+			userOpen: "<|start|>user<|message|>", userClose: "<|eot|>",
+			asstOpen: "<|start|>assistant", asstClose: "<|eot|>",
 			bareTurns:   true,
 			stops:       []string{"<|eot|>", "<|end_of_text|>"},
 			toolCalls:   "muse",

@@ -796,26 +796,26 @@ type server struct {
 	engine    *Engine    // for the endpoints that score rather than generate
 	modelName string     // reported by /v1/models and responses; defaults to "tensai"
 	model     *qwen
-	draft   *qwen
-	df      *dflash2 // a DFlash2 draft on the GPU, which prefill and step already feed
-	specK   int
-	tok     tokenizerIface
-	system  string
-	nCtx    int
-	temp    float64
-	topP    float64
-	penalty penalty
-	imEnd   int
-	eot     int
-	tm      tmpl
-	cache   promptCache
-	prefill func([]int, int) []float32
-	step    func(int, int) []float32
-	reset   func()
-	vlog    io.Writer
-	audio   *audioStore  // nil for a model that cannot hear
-	audioID int          // the audio placeholder's token id
-	embed   *EmbedServer // nil without an embedding model
+	draft     *qwen
+	df        *dflash2 // a DFlash2 draft on the GPU, which prefill and step already feed
+	specK     int
+	tok       tokenizerIface
+	system    string
+	nCtx      int
+	temp      float64
+	topP      float64
+	penalty   penalty
+	imEnd     int
+	eot       int
+	tm        tmpl
+	cache     promptCache
+	prefill   func([]int, int) []float32
+	step      func(int, int) []float32
+	reset     func()
+	vlog      io.Writer
+	audio     *audioStore  // nil for a model that cannot hear
+	audioID   int          // the audio placeholder's token id
+	embed     *EmbedServer // nil without an embedding model
 }
 
 // decodeNext renders the last of the generated ids for the stream.

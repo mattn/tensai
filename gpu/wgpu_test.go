@@ -1371,9 +1371,9 @@ func TestGPUGroupedCausalAttention16xF16(t *testing.T) {
 	d, kvDim := heads*dh, kvHeads*dh
 	rng := rand.New(rand.NewPCG(97, 0))
 	for _, tc := range []struct {
-		name      string
-		seq, nkv  int
-		window    int
+		name     string
+		seq, nkv int
+		window   int
 	}{
 		{"prefill-swa", 7, 19, 8},
 		{"decode-split", 1, 300, 0},
