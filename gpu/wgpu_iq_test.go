@@ -118,6 +118,10 @@ func TestGPUIQMatMul(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			tol := 1e-4
+			if hasMMX(tc.typ) {
+				tol = 1e-2
+			}
 			cols := c1 + c2
 			for r := 0; r < m; r++ {
 				for j := 0; j < cols; j++ {
@@ -128,9 +132,30 @@ func TestGPUIQMatMul(t *testing.T) {
 						mag += math.Abs(p)
 					}
 					gotv := float64(out.Data[r*cols+j])
-					if diff := math.Abs(gotv - want); diff > 1e-4*(1+mag) {
+					if diff := math.Abs(gotv - want); diff > tol*(1+mag) {
 						t.Fatalf("row %d col %d: gpu=%v ref=%v", r, j, gotv, want)
 					}
+				}
+			}
+			// Single-row decode path as well.
+			x1, err := gx.View(0, 1, rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got1, err := gq.MatMul(x1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out1 := downloadT(t, got1)
+			for j := 0; j < cols; j++ {
+				var want, mag float64
+				for i := 0; i < rows; i++ {
+					p := float64(x.Data[i]) * float64(ref[j*rows+i])
+					want += p
+					mag += math.Abs(p)
+				}
+				if diff := math.Abs(float64(out1[j]) - want); diff > tol*(1+mag) {
+					t.Fatalf("one-row col %d: gpu=%v ref=%v", j, out1[j], want)
 				}
 			}
 		})

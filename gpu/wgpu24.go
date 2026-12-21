@@ -351,6 +351,20 @@ func viewString(v wgpuStringView) string {
 	return svString(uintptr(unsafe.Pointer(v.data)), v.length)
 }
 
+// cbString reads a WGPUStringView passed by value to a C callback: on
+// SysV/AAPCS the 16-byte struct splits across two registers (a=data,
+// b=length), while on Windows x64 ABI structs larger than 8 bytes are
+// passed by hidden pointer (a=*wgpuStringView).
+func cbString(a, b uintptr) string {
+	if runtime.GOOS == "windows" {
+		if a == 0 {
+			return ""
+		}
+		return viewString(*(*wgpuStringView)(*(*unsafe.Pointer)(unsafe.Pointer(&a))))
+	}
+	return svString(a, b)
+}
+
 func libCandidates() []string {
 	if p := os.Getenv("TENSAI_WGPU_LIB"); p != "" {
 		return []string{p}
@@ -456,7 +470,7 @@ func loadWGPU() error {
 			if status == wgpuStatusSuccess {
 				cbAdapter = adapter
 			} else {
-				cbFailMsg = svString(msgData, msgLen)
+				cbFailMsg = cbString(msgData, msgLen)
 			}
 			return 0
 		})
@@ -464,7 +478,7 @@ func loadWGPU() error {
 			if status == wgpuStatusSuccess {
 				cbDevice = device
 			} else {
-				cbFailMsg = svString(msgData, msgLen)
+				cbFailMsg = cbString(msgData, msgLen)
 			}
 			return 0
 		})
@@ -472,13 +486,17 @@ func loadWGPU() error {
 			cbMapDone = true
 			cbMapOK = status == wgpuStatusSuccess
 			if !cbMapOK && cbFailMsg == "" {
-				cbFailMsg = svString(msgData, msgLen)
+				cbFailMsg = cbString(msgData, msgLen)
 			}
 			return 0
 		})
 		errorCB = purego.NewCallback(func(device uintptr, errType uint32, msgData, msgLen, ud1, ud2 uintptr) uintptr {
+			msg := cbString(msgData, msgLen)
+			if msg == "" {
+				msg = fmt.Sprintf("wgpu error %d", errType)
+			}
 			if uncapturedCB == "" {
-				uncapturedCB = svString(msgData, msgLen)
+				uncapturedCB = msg
 			}
 			return 0
 		})

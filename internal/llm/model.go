@@ -122,7 +122,15 @@ type config struct {
 	RopeThetaSWA float64 `json:"-"`
 	KVFromStart  int     `json:"-"`
 	PLEDim       int     `json:"-"`
-	LogitCap     float64 `json:"-"`
+	LogitCap     float64 `json:"final_logit_softcapping"`
+	// muse-glimmer scales logits by output_multiplier before tanh
+	// softcapping, applies weightless RMSNorm to token embeddings, uses
+	// post_norm_eps (1e-8) on its post-attention and post-FFN norms, and
+	// scales RMS-normalized queries by qk_scale_factor.
+	LogitScale  float64 `json:"output_multiplier"`
+	PostNormEps float64 `json:"post_norm_eps"`
+	QKScale     float64 `json:"qk_scale_factor"`
+	EmbedNorm   bool    `json:"-"`
 	// gptOss keeps the Hugging Face spelling of the fields above around
 	// for the loader, which needs its per-layer attention spans.
 	gptOss gptOssConfig `json:"-"`
@@ -219,9 +227,10 @@ func quantizeMat(m *tensai.Matrix, bits int) *qmat {
 type qblock struct {
 	ln1, ln2     []float32
 	qNorm, kNorm []float32 // Qwen3/Gemma per-head QK-norm; nil otherwise
-	postAttn     []float32 // Gemma sandwich norms; nil otherwise
+	postAttn     []float32 // Gemma/Muse Glimmer sandwich norms; nil otherwise
 	postFFN      []float32
-	noPE         bool           // smollm3: every fourth layer skips RoPE
+	postNormEps  float64        // eps for postAttn/postFFN; 0 = cfg.RMSEps
+	noPE         bool           // smollm3/muse-glimmer: global layers skip RoPE
 	headSz       int            // this layer's head width; gemma4 alternates 256 and 512
 	ff           int            // this layer's feed-forward width; 0 = cfg.Intermediate
 	kvHeads      int            // this layer's kv head count; 0 = cfg.KVHeads
@@ -231,13 +240,15 @@ type qblock struct {
 	vFromK       bool           // gemma4: this layer projects no values and attends against its keys
 	unitQK       bool           // gemma4: attention logits are not divided by sqrt(head)
 	ropeFF       []float32      // gemma4 global layers: per-pair rope frequency divisor
-	window       int            // gemma3: sliding-attention span; 0 = full
+	window       int            // gemma3/muse-glimmer: sliding-attention span; 0 = full
 	noYarn       bool           // plamo3 sliding layers: plain RoPE despite the config's YaRN
 	ropeTheta    float64        // per-layer rope base; 0 = the config default
 	ropeFreq     []float64      // precomputed theta^(-2*i/head_dim)
 	geglu        bool           // gemma3: gelu-tanh gate instead of silu
 	wQKV, wo     *tensai.Matrix // [in, out] after transposing HF's [out, in]
 	bQKV         []float32
+	wAttnGate    *tensai.Matrix // muse-glimmer: separate sigmoid gate on attn output
+	qAttnGate    *qmat
 	wGU, wDown   *tensai.Matrix
 	qQKV, qo     *qmat
 	qGU, qDown   *qmat
@@ -398,6 +409,10 @@ func loadConfig(path string) (config, error) {
 		if len(c.LayerTypes) != c.Layers {
 			return c, fmt.Errorf("qwen3_5 config lists %d layer types for %d layers", len(c.LayerTypes), c.Layers)
 		}
+	case "muse_glimmer":
+		if err := applyMuseGlimmer(&c); err != nil {
+			return c, err
+		}
 	case "gpt_oss":
 		var hf gptOssConfig
 		if err := json.Unmarshal(raw, &hf); err != nil {
@@ -410,7 +425,7 @@ func loadConfig(path string) (config, error) {
 		// without this the harmony channels leak into the answer.
 		c.ChatStyle = "gpt-oss"
 	default:
-		return c, fmt.Errorf("unsupported model_type %q (this example speaks qwen2, qwen3, qwen3_5, llama, smollm3, plamo3, and gpt_oss)", c.ModelType)
+		return c, fmt.Errorf("unsupported model_type %q (this example speaks qwen2, qwen3, qwen3_5, llama, smollm3, plamo3, gpt_oss, and muse_glimmer)", c.ModelType)
 	}
 	return c, nil
 }
@@ -472,13 +487,15 @@ func loadQwen(cfgPath, weightsPath string, bits int) (*qwen, error) {
 		}
 		return t.Data
 	}
-	// normVec reads an RMSNorm weight. qwen3_5 stores it Gemma-style, as
-	// the offset from one rather than the scale itself -- its weights
-	// initialize to zero, and the norm multiplies by (1 + w) -- so the
-	// one is folded in here and the kernel stays a plain multiply.
+	// normVec reads an RMSNorm weight. qwen3_5 and plamo3 store it
+	// Gemma-style as the offset from one; muse-glimmer does the same on
+	// its four per-layer norms (*layernorm.weight) while leaving the
+	// final norm unshifted.
 	normVec := func(name string) []float32 {
 		v := vec(name)
-		if cfg.ModelType == "qwen3_5" || cfg.ModelType == "plamo3" {
+		shift := cfg.ModelType == "qwen3_5" || cfg.ModelType == "plamo3" ||
+			(cfg.ModelType == "muse-glimmer" && strings.HasSuffix(name, "layernorm.weight"))
+		if shift {
 			w := make([]float32, len(v))
 			for i, x := range v {
 				w[i] = 1 + x
@@ -688,8 +705,31 @@ func loadQwen(cfgPath, weightsPath string, bits int) (*qwen, error) {
 				loadPlamo3Block(b, cfg, i, vec, linq)
 				return
 			}
-			b.noPE = i < len(cfg.NoRopeLayers) && cfg.NoRopeLayers[i] == 0
 			p := fmt.Sprintf("model.%slayers.%d.", cfg.Prefix, i)
+			if cfg.ModelType == "muse-glimmer" {
+				blockShape(b, cfg, i)
+				b.ln1 = normVec(p + "input_layernorm.weight")
+				b.postAttn = normVec(p + "post_attention_layernorm.weight")
+				b.ln2 = normVec(p + "pre_feedforward_layernorm.weight")
+				b.postFFN = normVec(p + "post_feedforward_layernorm.weight")
+				qScale := float32(cfg.QKScale)
+				if qScale == 0 {
+					qScale = 1
+				}
+				b.qNorm = make([]float32, m.headSz)
+				b.kNorm = make([]float32, m.headSz)
+				for j := range b.qNorm {
+					b.qNorm[j] = qScale
+					b.kNorm[j] = 1
+				}
+				b.wQKV, b.qQKV = linqFused(p+"self_attn.q_proj.weight", p+"self_attn.k_proj.weight", p+"self_attn.v_proj.weight")
+				b.wAttnGate, b.qAttnGate = linq(p + "self_attn.gate_proj.weight")
+				b.wo, b.qo = linq(p + "self_attn.o_proj.weight")
+				b.wGU, b.qGU = linqFused(p+"mlp.gate_proj.weight", p+"mlp.up_proj.weight")
+				b.wDown, b.qDown = linq(p + "mlp.down_proj.weight")
+				return
+			}
+			b.noPE = i < len(cfg.NoRopeLayers) && cfg.NoRopeLayers[i] == 0
 			b.ln1 = normVec(p + "input_layernorm.weight")
 			b.ln2 = normVec(p + "post_attention_layernorm.weight")
 			b.qNorm = normVecOpt(p + "self_attn.q_norm.weight")
@@ -1447,7 +1487,11 @@ func (m *qwen) forwardBatch(tokens []int, startPos int) *tensai.Matrix {
 
 	x := tensai.NewMatrix(n, hs)
 	for t, tk := range tokens {
-		m.embedRow(tk, x.Data[t*hs:(t+1)*hs])
+		row := x.Data[t*hs : (t+1)*hs]
+		m.embedRow(tk, row)
+		if cfg.EmbedNorm {
+			rmsnormInto(row, row, nil, cfg.RMSEps)
+		}
 	}
 	if s := m.embedScale(); s != 0 {
 		for i := range x.Data {
@@ -1464,6 +1508,17 @@ func (m *qwen) forwardBatch(tokens []int, startPos int) *tensai.Matrix {
 			panic(err.Error())
 		}
 	}
+	return m.forwardBlocks(x, pe, 0, startPos)
+}
+
+// forwardBlocks runs transformer blocks [fromLayer, len(m.blocks)) over
+// x in place, appending to each block's CPU KV cache from startPos.
+// Called with fromLayer=0 for CPU prefill and fromLayer=len(gq.layers)
+// when GPU memory only held a prefix of the layers.
+func (m *qwen) forwardBlocks(x, pe *tensai.Matrix, fromLayer, startPos int) *tensai.Matrix {
+	cfg := m.cfg
+	hs := cfg.HiddenSize
+	n := x.Rows
 	a := tensai.NewMatrix(n, hs)
 	norm := func(w []float32) {
 		for t := 0; t < n; t++ {
@@ -1477,7 +1532,7 @@ func (m *qwen) forwardBatch(tokens []int, startPos int) *tensai.Matrix {
 		w := n * cfg.Heads * m.headSz
 		qbuf, gbuf = make([]float32, w), make([]float32, w)
 	}
-	for li := range m.blocks {
+	for li := fromLayer; li < len(m.blocks); li++ {
 		b := &m.blocks[li]
 		// gemma4 alternates head widths from layer to layer, so the
 		// projection geometry belongs to the block rather than the model.
@@ -1522,6 +1577,10 @@ func (m *qwen) forwardBatch(tokens []int, startPos int) *tensai.Matrix {
 			}
 		} else {
 			qkv := mmb(a, b.wQKV, b.qQKV, b.bQKV)
+			var attnGate *tensai.Matrix
+			if b.wAttnGate != nil || b.qAttnGate != nil {
+				attnGate = mmb(a, b.wAttnGate, b.qAttnGate, nil)
+			}
 			// Two batch-wide backings detach the cache rows from the wide
 			// fused buffer instead of 2n little allocations per layer.
 			var kb, vb []float32
@@ -1637,11 +1696,17 @@ func (m *qwen) forwardBatch(tokens []int, startPos int) *tensai.Matrix {
 
 			if cfg.AttnOutputGate {
 				kernels.MulSigmoid(attn.Data, gbuf)
+			} else if attnGate != nil {
+				kernels.MulSigmoid(attn.Data, attnGate.Data)
 			}
 			proj := mmb(attn, b.wo, b.qo, b.bo)
 			if b.postAttn != nil {
+				postEps := cfg.RMSEps
+				if b.postNormEps > 0 {
+					postEps = b.postNormEps
+				}
 				for t := 0; t < n; t++ {
-					rmsnormInto(proj.Data[t*hs:(t+1)*hs], proj.Data[t*hs:(t+1)*hs], b.postAttn, cfg.RMSEps)
+					rmsnormInto(proj.Data[t*hs:(t+1)*hs], proj.Data[t*hs:(t+1)*hs], b.postAttn, postEps)
 				}
 			}
 			for i := range x.Data {
@@ -1687,8 +1752,12 @@ func (m *qwen) forwardBatch(tokens []int, startPos int) *tensai.Matrix {
 			down = mmb(gate, b.wDown, b.qDown, nil)
 		}
 		if b.postFFN != nil {
+			postEps := cfg.RMSEps
+			if b.postNormEps > 0 {
+				postEps = b.postNormEps
+			}
 			for t := 0; t < n; t++ {
-				rmsnormInto(down.Data[t*hs:(t+1)*hs], down.Data[t*hs:(t+1)*hs], b.postFFN, cfg.RMSEps)
+				rmsnormInto(down.Data[t*hs:(t+1)*hs], down.Data[t*hs:(t+1)*hs], b.postFFN, postEps)
 			}
 		}
 		for i := range x.Data {
@@ -1716,17 +1785,15 @@ func (m *qwen) step(token, pos int) []float32 {
 
 	x := make([]float32, hs)
 	m.embedRow(token, x)
+	if cfg.EmbedNorm {
+		rmsnormInto(x, x, nil, cfg.RMSEps)
+	}
 	if s := m.embedScale(); s != 0 {
 		for i := range x {
 			x[i] *= s
 		}
 	}
-	a := make([]float32, hs)
-
-	// gemma4 hands every block its own slice of this token's per-layer
-	// embedding, which is read off disk and mixed with a projection of
-	// the token embedding once per token.
-	var pe, pgate, pproj []float32
+	var pe []float32
 	if m.ple != nil {
 		emb := tensai.NewMatrix(1, hs)
 		copy(emb.Data, x)
@@ -1735,19 +1802,31 @@ func (m *qwen) step(token, pos int) []float32 {
 			panic(err.Error())
 		}
 		pe = peM.Data
+	}
+	return m.stepBlocks(x, pe, 0, pos)
+}
+
+// stepBlocks runs transformer blocks [fromLayer, len(m.blocks)) on a
+// single hidden state x at position pos and returns the final logits.
+func (m *qwen) stepBlocks(x, pe []float32, fromLayer, pos int) []float32 {
+	cfg := m.cfg
+	hs := cfg.HiddenSize
+	a := make([]float32, hs)
+	var pgate, pproj []float32
+	if pe != nil {
 		pgate, pproj = make([]float32, cfg.PLEDim), make([]float32, hs)
 	}
 
 	// Widths are per layer -- gemma4 alternates two head sizes -- so the
 	// scratch is sized for the widest and re-sliced each block.
 	maxHead := m.headSz
-	for li := range m.blocks {
+	for li := fromLayer; li < len(m.blocks); li++ {
 		if h := m.blocks[li].headSz; h > maxHead {
 			maxHead = h
 		}
 	}
 	maxKV := cfg.KVHeads
-	for li := range m.blocks {
+	for li := fromLayer; li < len(m.blocks); li++ {
 		maxKV = max(maxKV, m.kvHeadCount(&m.blocks[li]))
 	}
 	// Attention scores for this token: one contiguous row per head,
@@ -1760,11 +1839,18 @@ func (m *qwen) step(token, pos int) []float32 {
 	if cfg.AttnOutputGate {
 		qbuf, gbuf = make([]float32, maxQ), make([]float32, maxQ)
 	}
+	var attnGateBuf []float32
+	for li := fromLayer; li < len(m.blocks); li++ {
+		if m.blocks[li].wAttnGate != nil || m.blocks[li].qAttnGate != nil {
+			attnGateBuf = make([]float32, maxQ)
+			break
+		}
+	}
 	proj := make([]float32, hs)
 	gu := make([]float32, 2*cfg.Intermediate)
 	downBuf := make([]float32, hs)
 	dim := cfg.PLEDim
-	for li := range m.blocks {
+	for li := fromLayer; li < len(m.blocks); li++ {
 		b := &m.blocks[li]
 		headSz := m.headSize(b)
 		kvHeads := m.kvHeadCount(b)
@@ -1797,6 +1883,9 @@ func (m *qwen) step(token, pos int) []float32 {
 		}
 		row := qkv[:qkvW]
 		mvInto(row, a, b.wQKV, b.qQKV, b.bQKV)
+		if b.wAttnGate != nil || b.qAttnGate != nil {
+			mvInto(attnGateBuf[:qDim], a, b.wAttnGate, b.qAttnGate, nil)
+		}
 		q := row[:qDim]
 		if cfg.AttnOutputGate {
 			m.splitGate(row[:qProjW], qbuf, gbuf)
@@ -1855,10 +1944,16 @@ func (m *qwen) step(token, pos int) []float32 {
 		}
 		if cfg.AttnOutputGate {
 			kernels.MulSigmoid(att, gbuf[:qDim])
+		} else if b.wAttnGate != nil || b.qAttnGate != nil {
+			kernels.MulSigmoid(att, attnGateBuf[:qDim])
 		}
 		mvInto(proj, att, b.wo, b.qo, b.bo)
 		if b.postAttn != nil {
-			rmsnormInto(proj, proj, b.postAttn, cfg.RMSEps)
+			postEps := cfg.RMSEps
+			if b.postNormEps > 0 {
+				postEps = b.postNormEps
+			}
+			rmsnormInto(proj, proj, b.postAttn, postEps)
 		}
 		for i := range x {
 			x[i] += proj[i]
@@ -1897,7 +1992,11 @@ func (m *qwen) blockFFN(b *qblock, x, a, gu, downBuf []float32) {
 		down = downBuf
 	}
 	if b.postFFN != nil {
-		rmsnormInto(down, down, b.postFFN, cfg.RMSEps)
+		postEps := cfg.RMSEps
+		if b.postNormEps > 0 {
+			postEps = b.postNormEps
+		}
+		rmsnormInto(down, down, b.postFFN, postEps)
 	}
 	for i := range x {
 		x[i] += down[i]

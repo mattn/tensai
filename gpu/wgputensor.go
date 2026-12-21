@@ -889,7 +889,7 @@ fn attn_causal_g(@builtin(workgroup_id) wid: vec3<u32>,
     if (row >= ap.rows) {
         return;
     }
-    let grp = ap.d / ap.dkv;
+    let grp = min(ap.d / ap.dkv, 8u);
     let bh = row / ap.seqQ;
     let qi = row % ap.seqQ;
     let offQ = offs[bh].x;
@@ -2072,6 +2072,17 @@ fn gelu_mul_ip(@builtin(workgroup_id) wg: vec3<u32>,
     }
 }
 
+// mul_sigmoid_ip: dst = dst * sigmoid(src) — attention output gate.
+@compute @workgroup_size(256, 1, 1)
+fn mul_sigmoid_ip(@builtin(workgroup_id) wg: vec3<u32>,
+                  @builtin(num_workgroups) nwg: vec3<u32>,
+                  @builtin(local_invocation_id) lid: vec3<u32>) {
+    let idx = (wg.y * nwg.x + wg.x) * 256u + lid.x;
+    if (idx < ep.count) {
+        edst[idx] = edst[idx] / (1.0 + exp(-esrc[idx % ep.srcCount]));
+    }
+}
+
 // q4matmul multiplies f32 activation rows by an int4 weight matrix packed
 // four row-pair bytes per u32 (a byte holds one column's even row in the
 // low nibble and odd row in the high one, offset-binary). The -8 offset
@@ -2473,7 +2484,7 @@ fn attn_causal_gh(@builtin(workgroup_id) wid: vec3<u32>,
     if (row >= ap.rows) {
         return;
     }
-    let grp = ap.d / ap.dkv;
+    let grp = min(ap.d / ap.dkv, 8u);
     let bh = row / ap.seqQ;
     let qi = row % ap.seqQ;
     let offQ = offs[bh].x;
@@ -2695,7 +2706,7 @@ fn attn_split_gh(@builtin(workgroup_id) wid: vec3<u32>,
                  @builtin(local_invocation_id) lid: vec3<u32>) {
     let slab = wid.x;
     let kvh = wid.y;
-    let grp = ap.d / ap.dkv;
+    let grp = min(ap.d / ap.dkv, 8u);
     let offQ = offs[kvh].x;
     let offKV = offs[kvh].y;
     let t = lid.x;
@@ -2863,7 +2874,7 @@ fn attn_split_gh(@builtin(workgroup_id) wid: vec3<u32>,
 fn attn_reduce_g(@builtin(workgroup_id) wid: vec3<u32>,
                  @builtin(local_invocation_id) lid: vec3<u32>) {
     let kvh = wid.x;
-    let grp = ap.d / ap.dkv;
+    let grp = min(ap.d / ap.dkv, 8u);
     let slabs = ap.rows;
     let stride = 8u * ap.dh + 16u;
     let base = kvh * slabs * stride;
@@ -2917,16 +2928,17 @@ type gpuPipelines struct {
 	scale, softmax, attn, qmatmul                  uintptr
 	rmsnorm, rope, addIP, siluMulIP, q4matmul      uintptr
 	q4matmulT, layQ4matmulT                        uintptr
-	geluMulIP, qmatmulB, attnG, qmatmulT           uintptr
-	qacts, qmatmulI, attnF16, rowsToF16            uintptr
-	attnSplit, attnReduce, ropeCache               uintptr
-	layAttnSplit, layAttnReduce, layRopeCache      uintptr
-	gluSplit, layGluSplit                          uintptr
-	sliceCols, laySliceCols                        uintptr
-	layMatmul, layMatmulT, layMatmulS, layMatmulTS uintptr
-	layScale, laySoftmax, layAttn, layQmatmul      uintptr
-	layRmsnorm, layRope, layAddIP, laySiluMulIP    uintptr
-	layQ4matmul, layGeluMulIP, layQmatmulB         uintptr
+	geluMulIP, mulSigmoidIP, qmatmulB, attnG, qmatmulT uintptr
+	qacts, qmatmulI, attnF16, rowsToF16                uintptr
+	attnSplit, attnReduce, ropeCache                   uintptr
+	layAttnSplit, layAttnReduce, layRopeCache          uintptr
+	gluSplit, layGluSplit                              uintptr
+	sliceCols, laySliceCols                            uintptr
+	layMatmul, layMatmulT, layMatmulS, layMatmulTS     uintptr
+	layScale, laySoftmax, layAttn, layQmatmul          uintptr
+	layRmsnorm, layRope, layAddIP, laySiluMulIP        uintptr
+	layQ4matmul, layGeluMulIP, layMulSigmoidIP         uintptr
+	layQmatmulB                                        uintptr
 	layAttnG, layQmatmulT, layQacts, layQmatmulI   uintptr
 	layAttnF16, layRowsToF16                       uintptr
 	qmatmulSK, qmatmulSKR, layQmatmulSK            uintptr
@@ -2976,6 +2988,7 @@ func (g *Device) initPipelines() error {
 		{&g.pipes.q4matmul, &g.pipes.layQ4matmul, "q4matmul"},
 		{&g.pipes.q4matmulT, &g.pipes.layQ4matmulT, "q4matmul_t"},
 		{&g.pipes.geluMulIP, &g.pipes.layGeluMulIP, "gelu_mul_ip"},
+		{&g.pipes.mulSigmoidIP, &g.pipes.layMulSigmoidIP, "mul_sigmoid_ip"},
 		{&g.pipes.qmatmulB, &g.pipes.layQmatmulB, "qmatmul_b"},
 		{&g.pipes.attnG, &g.pipes.layAttnG, "attn_causal_g"},
 		{&g.pipes.qmatmulT, &g.pipes.layQmatmulT, "qmatmul_t"},
@@ -3063,7 +3076,7 @@ func (g *Device) releasePipelines() {
 		g.pipes.layMatmulTS, g.pipes.layScale, g.pipes.laySoftmax, g.pipes.layAttn,
 		g.pipes.layQmatmul, g.pipes.layRmsnorm, g.pipes.layRope,
 		g.pipes.layAddIP, g.pipes.laySiluMulIP, g.pipes.layQ4matmul,
-		g.pipes.layGeluMulIP, g.pipes.layQmatmulB, g.pipes.layAttnG,
+		g.pipes.layGeluMulIP, g.pipes.layMulSigmoidIP, g.pipes.layQmatmulB, g.pipes.layAttnG,
 		g.pipes.layQmatmulT, g.pipes.layQacts, g.pipes.layQmatmulI,
 		g.pipes.layAttnF16, g.pipes.layRowsToF16,
 	} {
@@ -3077,7 +3090,7 @@ func (g *Device) releasePipelines() {
 		g.pipes.qmatmul, g.pipes.rmsnorm, g.pipes.rope,
 		g.pipes.addIP, g.pipes.siluMulIP, g.pipes.q4matmul,
 		g.pipes.q4matmulT,
-		g.pipes.geluMulIP, g.pipes.qmatmulB, g.pipes.attnG,
+		g.pipes.geluMulIP, g.pipes.mulSigmoidIP, g.pipes.qmatmulB, g.pipes.attnG,
 		g.pipes.qmatmulT, g.pipes.sliceCols, g.pipes.qacts, g.pipes.qmatmulI,
 		g.pipes.attnF16, g.pipes.rowsToF16,
 	} {
@@ -3169,6 +3182,33 @@ func (g *Device) Flush() error {
 	wgpuMu.Lock()
 	defer wgpuMu.Unlock()
 	return g.flushLocked()
+}
+
+// Sync submits any pending queue writes and waits for the device to
+// finish them, so wgpu's staging buffers are reclaimed between chunks
+// of a multi-gigabyte weight upload.
+func (g *Device) Sync() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	wgpuMu.Lock()
+	defer wgpuMu.Unlock()
+	if g.closed {
+		return errors.New("tensai: gpu is closed")
+	}
+	if g.batchEnc != 0 {
+		if err := g.flushLocked(); err != nil {
+			return err
+		}
+	} else {
+		fnQueueSubmit(g.queue, 0, nil)
+	}
+	fnDevicePoll(g.device, 1, nil)
+	if uncapturedCB != "" {
+		msg := uncapturedCB
+		uncapturedCB = ""
+		return fmt.Errorf("tensai: gpu sync failed: %s", msg)
+	}
+	return nil
 }
 
 // uarCap sizes the uniform staging arena: a decode chunk stages well
@@ -3628,9 +3668,18 @@ func (g *Device) NewZeroTensor(shape ...int) (*Tensor, error) {
 		return nil, errors.New("tensai: gpu is closed")
 	}
 	t := &Tensor{g: g, shape: append([]int(nil), shape...)}
+	uncapturedCB = ""
 	t.buf = g.newBuffer(gpuTensorUsage, t.byteLen())
-	if t.buf == 0 {
-		return nil, errors.New("tensai: gpu buffer allocation failed")
+	if t.buf == 0 || uncapturedCB != "" {
+		if t.buf != 0 {
+			fnBufferRelease(t.buf)
+		}
+		msg := uncapturedCB
+		uncapturedCB = ""
+		if msg == "" {
+			msg = "gpu buffer allocation failed"
+		}
+		return nil, fmt.Errorf("tensai: %s", msg)
 	}
 	return t, nil
 }
@@ -3654,9 +3703,18 @@ func (g *Device) NewF16Tensor(shape ...int) (*Tensor, error) {
 		return nil, errors.New("tensai: gpu is closed")
 	}
 	t := &Tensor{g: g, shape: append([]int(nil), shape...), f16: true}
+	uncapturedCB = ""
 	t.buf = g.newBuffer(gpuTensorUsage, t.byteLen())
-	if t.buf == 0 {
-		return nil, errors.New("tensai: gpu buffer allocation failed")
+	if t.buf == 0 || uncapturedCB != "" {
+		if t.buf != 0 {
+			fnBufferRelease(t.buf)
+		}
+		msg := uncapturedCB
+		uncapturedCB = ""
+		if msg == "" {
+			msg = "gpu buffer allocation failed"
+		}
+		return nil, fmt.Errorf("tensai: %s", msg)
 	}
 	return t, nil
 }
@@ -3742,9 +3800,18 @@ func (g *Device) Upload(t *tensai.Tensor) (*Tensor, error) {
 	if err := g.checkSize(uint64(len(t.Data)) * 4); err != nil {
 		return nil, err
 	}
+	uncapturedCB = ""
 	buf := g.takeBuffer(gpuTensorUsage, uint64(len(t.Data))*4)
-	if buf == 0 {
-		return nil, errors.New("tensai: gpu buffer allocation failed")
+	if buf == 0 || uncapturedCB != "" {
+		if buf != 0 {
+			fnBufferRelease(buf)
+		}
+		msg := uncapturedCB
+		uncapturedCB = ""
+		if msg == "" {
+			msg = "gpu buffer allocation failed"
+		}
+		return nil, fmt.Errorf("tensai: %s", msg)
 	}
 	fnQueueWriteBuffer(g.queue, buf, 0, unsafe.Pointer(&t.Data[0]), uintptr(len(t.Data))*4)
 	runtime.KeepAlive(t)
@@ -4960,16 +5027,22 @@ func (g *Device) UploadQ8(q *quant.QMatrix) (*QMatrix, error) {
 	if err := g.checkSize(uint64(len(packed)) * 4); err != nil {
 		return nil, err
 	}
+	uncapturedCB = ""
 	buf := g.newBuffer(wgpuBufferUsageStorage|wgpuBufferUsageCopyDst, uint64(len(packed))*4)
 	sbuf := g.newBuffer(wgpuBufferUsageStorage|wgpuBufferUsageCopyDst, uint64(len(scales))*4)
-	if buf == 0 || sbuf == 0 {
+	if buf == 0 || sbuf == 0 || uncapturedCB != "" {
 		if buf != 0 {
 			fnBufferRelease(buf)
 		}
 		if sbuf != 0 {
 			fnBufferRelease(sbuf)
 		}
-		return nil, errors.New("tensai: gpu buffer allocation failed")
+		msg := uncapturedCB
+		uncapturedCB = ""
+		if msg == "" {
+			msg = "gpu buffer allocation failed"
+		}
+		return nil, fmt.Errorf("tensai: %s", msg)
 	}
 	fnQueueWriteBuffer(g.queue, buf, 0, unsafe.Pointer(&packed[0]), uintptr(len(packed))*4)
 	fnQueueWriteBuffer(g.queue, sbuf, 0, unsafe.Pointer(&scales[0]), uintptr(len(scales))*4)
@@ -5611,6 +5684,12 @@ func (t *Tensor) GeluMul(o *Tensor) error {
 	return t.eltwiseIP(t.g.pipes.geluMulIP, t.g.pipes.layGeluMulIP, o)
 }
 
+// MulSigmoid scales t in place by sigmoid(o): t = t * sigmoid(o), the
+// attention output gate used by Muse Glimmer.
+func (t *Tensor) MulSigmoid(o *Tensor) error {
+	return t.eltwiseIP(t.g.pipes.mulSigmoidIP, t.g.pipes.layMulSigmoidIP, o)
+}
+
 // CopyRowsInto copies t's whole buffer into dst starting at element offset
 // off — appending freshly projected k/v rows to a preallocated cache
 // without leaving the device.
@@ -5772,26 +5851,31 @@ func (q *Tensor) GroupedCausalAttention(k, v *Tensor, heads, kvHeads, seqKV, win
 		return nil, fmt.Errorf("tensai: kv cache of %d/%d elements is smaller than %d x %d", k.Size(), v.Size(), seqKV, kvDim)
 	}
 	// Groups of up to eight query heads sharing a KV head run in one
-	// workgroup (attn_causal_g), streaming each K and V row once per
-	// group; other shapes keep the per-head kernel.
+	// workgroup (attn_causal_g / attn_causal_gh), streaming each K and V
+	// row once per group; wider multiples of eight (e.g. 16x GQA) split
+	// into 8-head sub-groups against the same KV head.
 	group := heads / kvHeads
-	grouped := group > 1 && group <= 8 && dh <= 256
+	subGroup := group
+	if group > 8 && group%8 == 0 {
+		subGroup = 8
+	}
+	grouped := subGroup > 1 && subGroup <= 8 && dh <= 256
 	if k.f16 != v.f16 {
 		return nil, errors.New("tensai: k and v caches must share a precision")
 	}
 	if k.f16 && !grouped {
-		return nil, fmt.Errorf("tensai: the f16 cache path needs a query-head group of 2..8, got %d", group)
+		return nil, fmt.Errorf("tensai: the f16 cache path needs a query-head group of 2..8 or a multiple of 8, got %d", group)
 	}
 	nwg := heads
 	if grouped {
-		nwg = kvHeads
+		nwg = heads / subGroup
 	}
 	offs := make([]uint32, 4*nwg)
 	for h := 0; h < nwg; h++ {
 		if grouped {
-			offs[4*h] = uint32(h * group * dh)
-			offs[4*h+1] = uint32(h * dh)
-			offs[4*h+2] = uint32(h * group * dh)
+			offs[4*h] = uint32(h * subGroup * dh)
+			offs[4*h+1] = uint32(((h * subGroup) / group) * dh)
+			offs[4*h+2] = uint32(h * subGroup * dh)
 		} else {
 			offs[4*h] = uint32(h * dh)
 			offs[4*h+1] = uint32((h / group) * dh)
@@ -5803,7 +5887,7 @@ func (q *Tensor) GroupedCausalAttention(k, v *Tensor, heads, kvHeads, seqKV, win
 	// so a long context splits into KV slabs folded by a second, tiny
 	// dispatch. Short contexts stay serial: the fold costs a dispatch.
 	if grouped && k.f16 && seq == 1 && window == 0 && seqKV >= 256 && q.g.pipes.attnSplit != 0 {
-		return q.groupedDecodeSplit(k, v, kvHeads, dh, d, kvDim, seqKV, offs)
+		return q.groupedDecodeSplit(k, v, nwg, dh, d, kvDim, seqKV, offs)
 	}
 	rows := nwg * seq
 	params := [8]uint32{
@@ -6088,16 +6172,22 @@ func (g *Device) UploadQ4(q *quant.Q4Matrix) (*Q4Matrix, error) {
 	if err := g.checkSize(uint64(len(packed)) * 4); err != nil {
 		return nil, err
 	}
+	uncapturedCB = ""
 	buf := g.newBuffer(wgpuBufferUsageStorage|wgpuBufferUsageCopyDst, uint64(len(packed))*4)
 	sbuf := g.newBuffer(wgpuBufferUsageStorage|wgpuBufferUsageCopyDst, uint64(len(scales))*4)
-	if buf == 0 || sbuf == 0 {
+	if buf == 0 || sbuf == 0 || uncapturedCB != "" {
 		if buf != 0 {
 			fnBufferRelease(buf)
 		}
 		if sbuf != 0 {
 			fnBufferRelease(sbuf)
 		}
-		return nil, errors.New("tensai: gpu buffer allocation failed")
+		msg := uncapturedCB
+		uncapturedCB = ""
+		if msg == "" {
+			msg = "gpu buffer allocation failed"
+		}
+		return nil, fmt.Errorf("tensai: %s", msg)
 	}
 	fnQueueWriteBuffer(g.queue, buf, 0, unsafe.Pointer(&packed[0]), uintptr(len(packed))*4)
 	fnQueueWriteBuffer(g.queue, sbuf, 0, unsafe.Pointer(&scales[0]), uintptr(len(scales))*4)

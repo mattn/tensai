@@ -192,6 +192,9 @@ fn g1g(idx: u32) -> vec2<u32> {
 // by load2x; g2w is grid entry e signed by sign entry s.
 var<workgroup> g2t: array<u32, 512>;
 var<workgroup> g2s: array<u32, 128>;
+var<workgroup> g2st: array<u32, 2048>;
+var<workgroup> g3xxs: array<u32, 256>;
+var<workgroup> g3s: array<u32, 512>;
 
 fn load2x(lid: u32) {
     for (var i = lid; i < 512u; i = i + 256u) {
@@ -203,9 +206,60 @@ fn load2x(lid: u32) {
     workgroupBarrier();
 }
 
+fn load2s(lid: u32) {
+    for (var i = lid; i < 2048u; i = i + 256u) {
+        g2st[i] = iqt[T2S + i];
+    }
+    workgroupBarrier();
+}
+
+fn load3xxs(lid: u32) {
+    g3xxs[lid] = iqt[T3XXS + lid];
+    if (lid < 128u) {
+        g2s[lid] = iqt[TSIGNS + lid];
+    }
+    workgroupBarrier();
+}
+
+fn load3s(lid: u32) {
+    for (var i = lid; i < 512u; i = i + 256u) {
+        g3s[i] = iqt[T3S + i];
+    }
+    workgroupBarrier();
+}
+
+fn loadIQTab(lid: u32) {
+    if (IQTYPE == 16u) {
+        load2x(lid);
+    } else if (IQTYPE == 18u) {
+        load3xxs(lid);
+    } else if (IQTYPE == 21u) {
+        load3s(lid);
+    } else if (IQTYPE == 22u) {
+        load2s(lid);
+    } else if (IQTYPE == 19u) {
+        load1e(lid);
+    } else if (isIQ1()) {
+        load1s(lid);
+    }
+}
+
 fn g2w(e: u32, s: u32) -> vec2<u32> {
     let s8 = g2s[s];
     return vec2<u32>(sneg(g2t[2u * e], s8 & 15u), sneg(g2t[2u * e + 1u], s8 >> 4u));
+}
+
+fn g2sw(e: u32, s8: u32) -> vec2<u32> {
+    return vec2<u32>(sneg(g2st[2u * e], s8 & 15u), sneg(g2st[2u * e + 1u], s8 >> 4u));
+}
+
+fn g3w(i0: u32, i1: u32, s: u32) -> vec2<u32> {
+    let s8 = g2s[s];
+    return vec2<u32>(sneg(g3xxs[i0], s8 & 15u), sneg(g3xxs[i1], s8 >> 4u));
+}
+
+fn g3sw(i0: u32, i1: u32, s8: u32) -> vec2<u32> {
+    return vec2<u32>(sneg(g3s[i0], s8 & 15u), sneg(g3s[i1], s8 >> 4u));
 }
 
 // isub decodes sub-block ib of the block at word bw.
@@ -268,6 +322,53 @@ fn isub(bw: u32, ib: u32) -> ISub {
             let s0 = d * (0.5 + f32(sc & 15u));
             let s1 = d * (0.5 + f32(sc >> 4u));
             r.sc = vec4<f32>(s0, s0, s1, s1);
+            r.dl = vec4<f32>(0.0);
+        }
+        case 22u: { // IQ2_S
+            let qs = iqw[bw + ib];
+            let sg = iqw[bw + 8u + ib];
+            let qh = by(iqw[bw + 16u + ib / 4u], ib % 4u);
+            let sc = by(iqw[bw + 18u + ib / 4u], ib % 4u);
+            let d = f16lo(iqw[bw + 20u]) * 0.25;
+            r.w0 = vec4<u32>(
+                g2sw(by(qs, 0u) | ((qh << 8u) & 0x300u), by(sg, 0u)),
+                g2sw(by(qs, 1u) | ((qh << 6u) & 0x300u), by(sg, 1u)));
+            r.w1 = vec4<u32>(
+                g2sw(by(qs, 2u) | ((qh << 4u) & 0x300u), by(sg, 2u)),
+                g2sw(by(qs, 3u) | ((qh << 2u) & 0x300u), by(sg, 3u)));
+            let s0 = d * (0.5 + f32(sc & 15u));
+            let s1 = d * (0.5 + f32(sc >> 4u));
+            r.sc = vec4<f32>(s0, s0, s1, s1);
+            r.dl = vec4<f32>(0.0);
+        }
+        case 18u: { // IQ3_XXS
+            let aux = iqw[bw + 16u + ib];
+            let db = f16lo(iqw[bw + 24u]) * (0.5 + f32(aux >> 28u)) * 0.5;
+            let q0 = iqw[bw + 2u * ib];
+            let q1 = iqw[bw + 2u * ib + 1u];
+            r.w0 = vec4<u32>(
+                g3w(by(q0, 0u), by(q0, 1u), aux & 127u),
+                g3w(by(q0, 2u), by(q0, 3u), (aux >> 7u) & 127u));
+            r.w1 = vec4<u32>(
+                g3w(by(q1, 0u), by(q1, 1u), (aux >> 14u) & 127u),
+                g3w(by(q1, 2u), by(q1, 3u), (aux >> 21u) & 127u));
+            r.sc = vec4<f32>(db);
+            r.dl = vec4<f32>(0.0);
+        }
+        case 21u: { // IQ3_S
+            let sc = (by(iqw[bw + 26u], ib / 2u) >> (4u * (ib % 2u))) & 15u;
+            let db = f16lo(iqw[bw + 27u]) * f32(1u + 2u * sc);
+            let qh = by(iqw[bw + 16u + ib / 4u], ib % 4u);
+            let sg = iqw[bw + 18u + ib];
+            let q0 = iqw[bw + 2u * ib];
+            let q1 = iqw[bw + 2u * ib + 1u];
+            r.w0 = vec4<u32>(
+                g3sw(by(q0, 0u) | ((qh << 8u) & 256u), by(q0, 1u) | ((qh << 7u) & 256u), by(sg, 0u)),
+                g3sw(by(q0, 2u) | ((qh << 6u) & 256u), by(q0, 3u) | ((qh << 5u) & 256u), by(sg, 1u)));
+            r.w1 = vec4<u32>(
+                g3sw(by(q1, 0u) | ((qh << 4u) & 256u), by(q1, 1u) | ((qh << 3u) & 256u), by(sg, 2u)),
+                g3sw(by(q1, 2u) | ((qh << 2u) & 256u), by(q1, 3u) | ((qh << 1u) & 256u), by(sg, 3u)));
+            r.sc = vec4<f32>(db);
             r.dl = vec4<f32>(0.0);
         }
         default: {
@@ -398,13 +499,7 @@ func iqmmxMain(ko int) string {
 	p("    let s = lid.x %% S;")
 	p("    let j0 = wid.x * G * %du + lid.x / S;", ko)
 	p("    let pk = wid.y;")
-	p("    if (IQTYPE == 16u) {")
-	p("        load2x(lid.x);")
-	p("    } else if (IQTYPE == 19u) {")
-	p("        load1e(lid.x);")
-	p("    } else if (isIQ1()) {")
-	p("        load1s(lid.x);")
-	p("    }")
+	p("    loadIQTab(lid.x);")
 	p("    let rs = iqp.nb * iqp.bwords;")
 	p("    let mixed = (iqp.flags & 4u) != 0u;")
 	p("    let per = iqp.nb * 8u;")
@@ -502,13 +597,7 @@ func iqmmgMain(mr, ko int) string {
 	p("    if (g >= workgroupUniformLoad(&mmgN)) {")
 	p("        return;")
 	p("    }")
-	p("    if (IQTYPE == 16u) {")
-	p("        load2x(lid.x);")
-	p("    } else if (IQTYPE == 19u) {")
-	p("        load1e(lid.x);")
-	p("    } else if (isIQ1()) {")
-	p("        load1s(lid.x);")
-	p("    }")
+	p("    loadIQTab(lid.x);")
 	p("    let gb = 1u + g * 18u;")
 	p("    // A group whose expert another slice of the bank holds is that")
 	p("    // slice's dispatch to run.")
@@ -595,4 +684,78 @@ func mmgChunk(p func(string, ...any), mr, ko int, cond string) {
 		p("        workgroupBarrier();")
 	}
 	p("    }")
+}
+
+// iqmmMain writes iq_mm<mr>, the dense i-quant matmul over int8
+// activations (kq_q8x): S = pad3 lanes cooperate on ko outputs across mr
+// activation rows, decoding each 32-weight sub-block once from the
+// workgroup-staged codebook and dotting it four bytes at a time via
+// dot4I8Packed against all mr rows.
+func iqmmMain(mr, ko int) string {
+	var b strings.Builder
+	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	p("@compute @workgroup_size(256, 1, 1)")
+	p("fn iq_mm%d(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {", mr)
+	p("    loadIQTab(lid.x);")
+	p("    let S = iqp.pad3;")
+	p("    let G = 256u / S;")
+	p("    let s = lid.x %% S;")
+	p("    let j0 = wid.x * G * %du + lid.x / S;", ko)
+	p("    let r0 = wid.y * %du;", mr)
+	p("    let rs = iqp.nb * iqp.bwords;")
+	p("    let T = iqp.nb * 8u;")
+	for r := 0; r < mr; r++ {
+		p("    let x%d = min(r0 + %du, iqp.m - 1u);", r, r)
+		for k := 0; k < ko; k++ {
+			p("    var a%d_%d = 0.0;", r, k)
+		}
+	}
+	for k := 0; k < ko; k++ {
+		p("    let w%d = iqp.woff + min(j0 + %du * G, iqp.cols - 1u) * rs;", k, k)
+	}
+	p("    for (var c = s; c < T; c = c + S) {")
+	p("        let bk = c / 8u;")
+	p("        let ib = c %% 8u;")
+	p("        let xe = 256u * bk + 32u * ib;")
+	for k := 0; k < ko; k++ {
+		p("        let d%d = isub(w%d + bk * iqp.bwords, ib);", k, k)
+	}
+	for r := 0; r < mr; r++ {
+		p("        {")
+		p("            let xq0 = kxq(x%d, xe);", r)
+		p("            let xq1 = kxq(x%d, xe + 16u);", r)
+		p("            let dx = kxd(x%d, xe);", r)
+		p("            var sx = vec4<f32>(0.0);")
+		p("            if (isIQ1()) {")
+		p("                sx = vec4<f32>(f32(ksum(xq0.x) + ksum(xq0.y)), f32(ksum(xq0.z) + ksum(xq0.w)),")
+		p("                    f32(ksum(xq1.x) + ksum(xq1.y)), f32(ksum(xq1.z) + ksum(xq1.w)));")
+		p("            }")
+		for k := 0; k < ko; k++ {
+			p("            a%d_%d = a%d_%d + dx * idot(d%d, xq0, xq1, sx);", r, k, r, k, k)
+		}
+		p("        }")
+	}
+	p("    }")
+	p("    let nr = min(%du, iqp.m - r0);", mr)
+	for k := 0; k < ko; k++ {
+		for r := 0; r < mr; r++ {
+			p("    kred[lid.x * %du + %du] = a%d_%d;", mr, r, r, k)
+		}
+		p("    workgroupBarrier();")
+		p("    for (var o = lid.x; o < G * %du; o = o + 256u) {", mr)
+		p("        let g = o / %du;", mr)
+		p("        let q = o %% %du;", mr)
+		p("        let jo = wid.x * G * %du + g + %du * G;", ko, k)
+		p("        var v = 0.0;")
+		p("        for (var t = 0u; t < S; t = t + 1u) {")
+		p("            v = v + kred[(g * S + t) * %du + q];", mr)
+		p("        }")
+		p("        if (q < nr && jo < iqp.cols) {")
+		p("            mmstore(jo, r0 + q, v);")
+		p("        }")
+		p("    }")
+		p("    workgroupBarrier();")
+	}
+	p("}")
+	return b.String()
 }

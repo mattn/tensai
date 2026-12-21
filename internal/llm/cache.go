@@ -34,8 +34,9 @@ const cacheMagic = "TSAICCH\x00"
 // record, and a quantized weight records the rotation its input takes.
 // 5: the embedding table is left in the gguf and read a row at a time,
 // so it is no longer in the cache. 6: i-quant weights stay as the gguf
-// stores them, and the cache records where rather than a copy.
-const cacheFormat = 6
+// stores them, and the cache records where rather than a copy. 7: each
+// block carries an optional separate attention output gate (muse-glimmer).
+const cacheFormat = 7
 
 // Record kinds, one per weight representation the model can hold.
 const (
@@ -115,6 +116,8 @@ func walkWeights(m *qwen, c weightCodec) {
 		c.vec(&b.bQKV)
 		c.mat(&b.wQKV)
 		c.qmat(&b.qQKV)
+		c.mat(&b.wAttnGate)
+		c.qmat(&b.qAttnGate)
 		c.mat(&b.wo)
 		c.qmat(&b.qo)
 		c.mat(&b.wGU)

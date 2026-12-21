@@ -197,18 +197,26 @@ func gelu(v []float32) {
 	}
 }
 
-// capLogits squashes the final logits through Gemma's tanh soft cap.
+// capLogits scales the final logits by LogitScale (muse-glimmer) and
+// squashes them through tanh softcapping (gemma4, muse-glimmer).
 // A quarter of a million of them go through it every token, which is
 // worth the same workers the projection that produced them used: it was
 // a tenth of the decode step on its own.
 func (m *qwen) capLogits(logits []float32) []float32 {
+	scale := float32(m.cfg.LogitScale)
 	cap := float32(m.cfg.LogitCap)
-	if cap == 0 {
+	if scale == 0 && cap == 0 {
 		return logits
 	}
 	workpool.Run(len(logits), 64, func(lo, hi int) {
 		for i, v := range logits[lo:hi] {
-			logits[lo+i] = float32(math.Tanh(float64(v/cap))) * cap
+			if scale != 0 {
+				v *= scale
+			}
+			if cap != 0 {
+				v = float32(math.Tanh(float64(v/cap))) * cap
+			}
+			logits[lo+i] = v
 		}
 	})
 	return logits
