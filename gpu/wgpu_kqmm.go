@@ -421,7 +421,11 @@ func iqmmxMain(ko int) string {
 	p("        }")
 	p("        let bk = u / 8u;")
 	p("        let ib = u %% 8u;")
-	p("        let eb = iqp.woff + moeIds[pi] * iqp.pad0 + bk * iqp.bwords;")
+	p("        let e = moeIds[pi];")
+	p("        if (!eIn(e)) {")
+	p("            wt = 0.0;")
+	p("        }")
+	p("        let eb = iqp.woff + eOff(e) + bk * iqp.bwords;")
 	p("        let xe = 256u * bk + 32u * ib;")
 	p("        let xq0 = kxq(xr, xe);")
 	p("        let xq1 = kxq(xr, xe + 16u);")
@@ -444,7 +448,7 @@ func iqmmxMain(ko int) string {
 		p("        for (var t = 0u; t < S; t = t + 1u) {")
 		p("            v = v + kred[lid.x * S + t];")
 		p("        }")
-		p("        if (jo < iqp.cols) {")
+		p("        if (jo < iqp.cols && (mixed || eIn(moeIds[pk]))) {")
 		p("            let at = iqp.coff + jo + pk * iqp.ocols;")
 		p("            if ((iqp.flags & 2u) != 0u) {")
 		p("                v = v + iqo[at];")
@@ -462,6 +466,7 @@ func iqmmxMain(ko int) string {
 const mmgShared = `
 var<workgroup> mmgN: u32;
 var<workgroup> mmgC: u32;
+var<workgroup> mmgE: u32;
 `
 
 // iqmmgMain writes iq_mmg<mr>, the experts over int8 activations with the
@@ -493,6 +498,14 @@ func iqmmgMain(mr, ko int) string {
 	p("        load1s(lid.x);")
 	p("    }")
 	p("    let gb = 1u + g * 18u;")
+	p("    // A group whose expert another slice of the bank holds is that")
+	p("    // slice's dispatch to run.")
+	p("    if (lid.x == 0u) {")
+	p("        mmgE = moeIds[gb];")
+	p("    }")
+	p("    if (!eIn(workgroupUniformLoad(&mmgE))) {")
+	p("        return;")
+	p("    }")
 	p("    if (lid.x == 0u) {")
 	p("        mmgC = moeIds[gb + 1u];")
 	p("    }")
@@ -504,7 +517,7 @@ func iqmmgMain(mr, ko int) string {
 	p("    let rs = iqp.nb * iqp.bwords;")
 	p("    let T = iqp.nb * 8u;")
 	p("    let ones = 0x01010101u;")
-	p("    let eo = iqp.woff + moeIds[gb] * iqp.pad0;")
+	p("    let eo = iqp.woff + eOff(moeIds[gb]);")
 	for k := 0; k < ko; k++ {
 		p("    let w%d = eo + min(j0 + %du * G, iqp.cols - 1u) * rs;", k, k)
 	}
