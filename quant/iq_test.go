@@ -152,16 +152,18 @@ func TestIQMatVec(t *testing.T) {
 				t.Errorf("%s col %d: kernel %v, portable %v", tc.name, j, out[j], gen)
 			}
 		}
-		// The batched form agrees with row-by-row matvecs.
-		xm := tensai.NewMatrix(3, rows)
+		// The batched form agrees with row-by-row matvecs, bit for bit:
+		// nine rows are two batches of four (iqCol4) and one left over.
+		const batch = 9
+		xm := tensai.NewMatrix(batch, rows)
 		for i := range xm.Data {
 			xm.Data[i] = tensai.Float(rng.NormFloat64())
 		}
-		om := tensai.NewMatrix(3, q.Cols)
+		om := tensai.NewMatrix(batch, q.Cols)
 		if err := q.MatMul(xm, om); err != nil {
 			t.Fatal(err)
 		}
-		for r := 0; r < 3; r++ {
+		for r := 0; r < batch; r++ {
 			if err := q.MatVec(xm.Data[r*rows:(r+1)*rows], out); err != nil {
 				t.Fatal(err)
 			}
@@ -171,6 +173,27 @@ func TestIQMatVec(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// BenchmarkIQMatMul is a 64-token prefill against one projection.
+func BenchmarkIQMatMul(b *testing.B) {
+	rng := rand.New(rand.NewPCG(7, 8))
+	for _, tc := range iqTypes {
+		b.Run(tc.name, func(b *testing.B) {
+			const rows, cols, batch = 4096, 4096, 64
+			q, _ := NewIQMatrix(rows)
+			q.Append(tc.typ, cols, randomIQ(rng, tc.typ, rows, cols))
+			x := tensai.NewMatrix(batch, rows)
+			for i := range x.Data {
+				x.Data[i] = tensai.Float(rng.NormFloat64())
+			}
+			out := tensai.NewMatrix(batch, cols)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				q.MatMul(x, out)
+			}
+		})
 	}
 }
 

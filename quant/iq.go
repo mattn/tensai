@@ -288,13 +288,48 @@ func (q *IQMatrix) MatVec(x, out []tensai.Float) error {
 		q.iqCols(out, xs, bs, 0, q.Cols)
 		return nil
 	}
-	workpool.Run(q.Cols, 8, func(lo, hi int) { q.iqCols(out, xs, bs, lo, hi) })
+	// Not workpool.Run: its resident pool stops at four workers, which is
+	// what the int8 and int4 matvecs need to saturate memory bandwidth.
+	// The i-quant kernels are bound by their codebook lookups instead, at
+	// a few GB/s a core, so they want every core: measured on a 30B model,
+	// all of them decode 2.3x faster than four. A call takes milliseconds,
+	// so the goroutine wake Run exists to avoid does not register.
+	workpool.Bulk(q.Cols, 8, func(lo, hi int) { q.iqCols(out, xs, bs, lo, hi) })
 	return nil
 }
 
+// iqCols4 fills out[lo:hi] of rows r..r+3 of a batch: xs, bs and out
+// hold the whole batch, row-major.
+func (q *IQMatrix) iqCols4(out []tensai.Float, xs []int8, bs []tensai.Float, r, lo, hi int) {
+	nb := q.Rows / 256
+	var xr [4][]int8
+	var br [4][]tensai.Float
+	var dsc [4][]uint32
+	scratch := make([]uint32, 4*nb)
+	for i := range 4 {
+		xr[i] = xs[(r+i)*q.Rows : (r+i+1)*q.Rows]
+		br[i] = bs[(r+i)*nb : (r+i+1)*nb]
+		dsc[i] = scratch[i*nb : (i+1)*nb]
+	}
+	var o [4]tensai.Float
+	base := 0
+	for _, p := range q.Parts {
+		a, z := max(lo, base), min(hi, base+p.Cols)
+		bb := IQBlockBytes(p.Type)
+		rb := nb * bb
+		for j := a; j < z; j++ {
+			iqCol4(p.Type, p.Data[(j-base)*rb:(j-base+1)*rb], bb, &xr, &br, &dsc, &o)
+			for i := range 4 {
+				out[(r+i)*q.Cols+j] = o[i]
+			}
+		}
+		base += p.Cols
+	}
+}
+
 // MatMul computes out = x @ Q for a batch of activation rows. Each row
-// quantizes once; every output decodes its blocks once per row, which a
-// batch-blocked kernel can later amortize.
+// quantizes once, and every output decodes its blocks once per four rows
+// (iqCol4); the rows a batch has past a multiple of four go one by one.
 func (q *IQMatrix) MatMul(x, out *tensai.Matrix) error {
 	if x.Cols != q.Rows || out.Rows != x.Rows || out.Cols != q.Cols {
 		return fmt.Errorf("tensai: i-quant matmul shape mismatch: x %dx%d out %dx%d, want %dx%d",
@@ -307,7 +342,11 @@ func (q *IQMatrix) MatMul(x, out *tensai.Matrix) error {
 		iqActs(x.Data[r*q.Rows:(r+1)*q.Rows], xs[r*q.Rows:(r+1)*q.Rows], bs[r*nb:(r+1)*nb])
 	}
 	run := func(lo, hi int) {
-		for r := 0; r < x.Rows; r++ {
+		r := 0
+		for ; r+4 <= x.Rows; r += 4 {
+			q.iqCols4(out.Data, xs, bs, r, lo, hi)
+		}
+		for ; r < x.Rows; r++ {
 			q.iqCols(out.Data[r*q.Cols:(r+1)*q.Cols], xs[r*q.Rows:(r+1)*q.Rows], bs[r*nb:(r+1)*nb], lo, hi)
 		}
 	}
