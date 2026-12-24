@@ -367,6 +367,39 @@ func repackQ4K(dst *quant.Q4Matrix, raw []byte, out, in, colOff int, colMap func
 	}
 }
 
+// packQ4K repacks Q4_K tensors that share an input width into one
+// min-form Q4Matrix, their outputs side by side. perms, when not nil,
+// holds each tensor's row permutation for unpermuteMap.
+func packQ4K(f *gguf.File, names []string, perms []int) (*qmat, error) {
+	// One scale a super-block needs an eighth of the table, 17% less
+	// memory for a decode step to read.
+	group, in, total := 256, 0, 0
+	raws, outs := make([][]byte, len(names)), make([]int, len(names))
+	for i, name := range names {
+		_, shape, _ := f.Info(name)
+		_, raw, err := f.RawTensor(name)
+		if err != nil {
+			return nil, err
+		}
+		raws[i], outs[i], in = raw, shape[0], shape[1]
+		total += outs[i]
+		if group == 256 && !q4kShared(raw) {
+			group = 32
+		}
+	}
+	dst := quant.NewQ4Matrix(in, total, group, true)
+	off := 0
+	for i, raw := range raws {
+		perm := 0
+		if perms != nil {
+			perm = perms[i]
+		}
+		repackQ4K(dst, raw, outs[i], in, off, unpermuteMap(outs[i], perm))
+		off += outs[i]
+	}
+	return qmatQ4(dst), nil
+}
+
 // repackQ6K copies a Q6_K tensor's super-blocks — [out, in] with sixteen
 // 16-value sub-groups per 256, each carrying an int8 scale against one
 // f16 super-factor — into columns of a transposed Group-16 Q8GMatrix.
@@ -1266,27 +1299,11 @@ func loadGGUF(path string, bits int, direct, keepIQ, cache bool, vlog io.Writer)
 			}
 			return qmatQ8G(dst)
 		}
-		// One scale a super-block needs an eighth of the table, 17% less
-		// memory for a decode step to read.
-		group := 256
-		raws := make([][]byte, len(names))
-		for i, name := range names {
-			_, raw, err := g.RawTensor(name)
-			if err != nil {
-				panic(err)
-			}
-			raws[i] = raw
-			if group == 256 && !q4kShared(raw) {
-				group = 32
-			}
+		q, err := packQ4K(g, names, perms)
+		if err != nil {
+			panic(err)
 		}
-		dst := quant.NewQ4Matrix(in, total, group, true)
-		colOff := 0
-		for i, raw := range raws {
-			repackQ4K(dst, raw, outs[i], in, colOff, unpermuteMap(outs[i], perms[i]))
-			colOff += outs[i]
-		}
-		return qmatQ4(dst)
+		return q
 	}
 	// linDirect4 repacks Q4_0 tensors into a fused Group-32 Q4Matrix.
 	linDirect4 := func(names []string, perms []int) *qmat {

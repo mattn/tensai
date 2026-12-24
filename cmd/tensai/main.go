@@ -68,7 +68,7 @@ func modelFlags(fs *flag.FlagSet) (*llm.Options, func()) {
 	fs.BoolVar(&o.Verbose, "verbose", false, "same as -v")
 	fs.BoolVar(&o.Requant, "requant", false, "requantize gguf weights through float32 instead of repacking their stored blocks")
 	fs.BoolVar(&o.NoCache, "nocache", false, "neither write nor reuse the repack cache file the first .gguf load leaves next to the model")
-	draft := fs.String("draft", "", "a smaller same-family model for speculative decoding, named the way -model is; or, for a Qwen4 model with -gpu, a DFlash2 draft .gguf")
+	draft := fs.String("draft", "", "a smaller same-family model for speculative decoding, named the way -model is; or a DFlash2 draft .gguf, for a Qwen4 model with -gpu or a Muse Glimmer on the CPU")
 	fs.IntVar(&o.SpecK, "spec", 3, "draft tokens proposed per speculative step")
 	fs.StringVar(&o.Tools, "tool", "", "tools the model may call, comma-separated: "+strings.Join(llm.ToolNames(), ", "))
 	fs.BoolVar(&o.Think, "think", false, "let Qwen3 models reason in a <think> block before answering")

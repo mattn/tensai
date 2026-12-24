@@ -10,12 +10,8 @@ package llm
 // with, and the rows it keeps are injected for the next block.
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
-	"math/rand/v2"
-	"time"
 
 	tensai "github.com/mattn/tensai"
 	"github.com/mattn/tensai/encoding/gguf"
@@ -224,6 +220,18 @@ const (
 	dfWindow = 2048
 )
 
+// dfGPUCosts is in milliseconds as measured on a Radeon 680M with
+// Qwen4-35B-A3B UD-IQ1_S. The kernels step at five rows, where the dense
+// matmuls take eight rows a workgroup. Sampling's part is a Ryzen 7
+// 7735HS over Qwen4's 248320-token vocabulary.
+var dfGPUCosts = dfCosts{
+	verify:  []float64{62, 66, 74, 76, 93, 97, 102, 107, 114, 121, 127, 134, 140, 147, 153, 160},
+	draft:   22,
+	nucleus: 5,
+	sample:  2,
+	warm:    12,
+}
+
 type dfKernels struct{ conv, qk, attn, topk *gpu.Kernel }
 
 type dfLayer struct {
@@ -233,6 +241,7 @@ type dfLayer struct {
 }
 
 type dflash2 struct {
+	dfDecoder
 	gx     *gpuX4
 	f      *gguf.File
 	k      dfKernels
@@ -240,21 +249,12 @@ type dflash2 struct {
 	fc     *gpu.IQMatrix
 	// The fused features' norm, the final norm, the selector's gate.
 	encNorm, outNorm, selHidden *gpu.Tensor
-	// The selector's tables, bfloat16 rows of dfRank a token.
-	pred, succ []byte
-	taps       []int
-	block      int
-	mask       []float32 // the mask token's embedding
-	eps        float64
+	sel                         *dfSelector
+	taps                        []int
+	mask                        []float32 // the mask token's embedding
+	eps                         float64
 	// The first position injected, -1 before any, and the next.
 	first, next int
-	// The last block's confidences, and how many of a block to verify.
-	conf  []float64
-	width adaptiveWidth
-	// How long the last speculate took after the prompt.
-	decode time.Duration
-	rounds int       // drafted in the last generate
-	es     []float64 // nucleusProb's scratch
 	// Scratch, a block's rows (or an injection's, up to x4MaxRows).
 	in, h, h2, xn, cv, q, att, gate, lists, list, out *gpu.Tensor
 	owned                                             []*gpu.Tensor
@@ -269,6 +269,7 @@ func newDFlash2(gx *gpuX4, path string) (d *dflash2, err error) {
 		return nil, err
 	}
 	d = &dflash2{gx: gx, f: f, first: -1}
+	d.dev, d.nCtx, d.width.costs = d, gx.nCtx, dfGPUCosts
 	defer func() {
 		if r := recover(); r != nil {
 			d.free()
@@ -343,29 +344,7 @@ func newDFlash2(gx *gpuX4, path string) (d *dflash2, err error) {
 	if d.selHidden.Size() != dfRank*hs {
 		panic("selector gate shape")
 	}
-	// The selector tables are read as BF16; a file that quantized them
-	// gets them widened back.
-	bf16 := func(n string) []byte {
-		typ, raw, err := f.RawTensor(n)
-		if err != nil {
-			panic(err)
-		}
-		if typ == "BF16" {
-			return raw
-		}
-		t, err := f.Tensor(n)
-		if err != nil {
-			panic(err)
-		}
-		out := make([]byte, 2*len(t.Data))
-		for i, v := range t.Data {
-			b := math.Float32bits(v)
-			b += 0x7fff + b>>16&1 // round to nearest, ties to even
-			binary.LittleEndian.PutUint16(out[2*i:], uint16(b>>16))
-		}
-		return out
-	}
-	d.pred, d.succ = bf16("selector_predecessor.weight"), bf16("selector_successor.weight")
+	d.sel = must(newDFSelector(f, dfRank, dfTopK))
 	nCtx := gx.nCtx
 	d.layers = make([]dfLayer, 5)
 	for i := range d.layers {
@@ -472,7 +451,7 @@ func (d *dflash2) inject(pos, n int) {
 
 // propose forecasts the block after anchor at pos and walks the
 // selector: block-1 tokens, greedy.
-func (d *dflash2) propose(anchor, pos int) []int {
+func (d *dflash2) propose(anchor, pos int) ([]int, []float64) {
 	gx := d.gx
 	if pos != d.next || d.first < 0 {
 		panic(fmt.Sprintf("dflash2: forecast at %d, injected up to %d", pos, d.next))
@@ -530,52 +509,7 @@ func (d *dflash2) propose(anchor, pos int) []int {
 	lg.Free()
 	out := must(d.out.Download()).Data
 	nl := x4MaxRows * dfTopK * 2
-	return d.walk(anchor, out[:nl], out[nl:], d.conf[:0])
-}
-
-// walk picks each position's candidate greedily under the selector:
-// candidate c after token prev scores its logit plus pred[prev] . gate .
-// succ[c]. It appends each pick's probability among the candidates to
-// conf.
-func (d *dflash2) walk(anchor int, list, gate []float32, conf []float64) []int {
-	defer func() { d.conf = conf }()
-	out := make([]int, 0, d.block-1)
-	prev := anchor
-	rowOf := func(tab []byte, id int) []byte { return tab[id*dfRank*2 : (id+1)*dfRank*2] }
-	bf := func(b []byte, r int) float32 {
-		return math.Float32frombits(uint32(binary.LittleEndian.Uint16(b[r*2:])) << 16)
-	}
-	var cond [dfRank]float32
-	for i := 1; i < d.block; i++ {
-		g := gate[i*dfRank : (i+1)*dfRank]
-		pr := rowOf(d.pred, prev)
-		for r := range cond {
-			cond[r] = bf(pr, r) * g[r]
-		}
-		best, bestScore := -1, float32(math.Inf(-1))
-		var scores [dfTopK]float32
-		for c := range dfTopK {
-			e := list[((i-1)*dfTopK+c)*2:]
-			id := int(e[0])
-			sr := rowOf(d.succ, id)
-			s := e[1]
-			for r := range cond {
-				s += cond[r] * bf(sr, r)
-			}
-			scores[c] = s
-			if s > bestScore {
-				best, bestScore = id, s
-			}
-		}
-		var z float64
-		for _, s := range scores {
-			z += math.Exp(float64(s - bestScore))
-		}
-		conf = append(conf, 1/z)
-		out = append(out, best)
-		prev = best
-	}
-	return out
+	return d.sel.walk(anchor, out[:nl], out[nl+dfRank:nl+B*dfRank], nil, nil)
 }
 
 // pass runs tokens through the target at pos as gx.run does, a pass of
@@ -604,144 +538,32 @@ func (d *dflash2) pass(tokens []int, pos, want int) []float32 {
 func (d *dflash2) prefill(tokens []int, pos int) []float32 { return d.pass(tokens, pos, x4LogitsLast) }
 func (d *dflash2) step(token, pos int) []float32           { return d.pass([]int{token}, pos, x4LogitsLast) }
 
+// plain, check and keep are the decoder's view of the target.
+func (d *dflash2) plain(token, pos int, greedy bool) []float32 {
+	if greedy {
+		return d.pass([]int{token}, pos, x4LogitsArgmax)
+	}
+	return d.step(token, pos)
+}
+
+func (d *dflash2) check(block []int, pos int, greedy bool) []float32 {
+	want := x4LogitsAll
+	if greedy {
+		want = x4LogitsArgmax
+	}
+	return d.gx.run(block, pos, want, true)
+}
+
+func (d *dflash2) keep(pos, n int) {
+	d.gx.commit(n)
+	d.inject(pos, n)
+}
+
 // resetAll forgets the target's context and the draft's.
 func (d *dflash2) resetAll() {
 	d.gx.reset()
 	d.reset()
 	d.width.reset(false)
-}
-
-// generate decodes after a context of pos tokens whose last logits are
-// lg: it samples at temp (greedy at 0) and topP, the draft proposing
-// blocks the target verifies, until isEnd, limit tokens, the context or
-// emit says stop. Verification under sampling is the exact rule for a
-// draft that proposes one token a position: a proposal x is kept with
-// the target's probability of x, and a rejected one is replaced by a draw
-// from the target's distribution without it.
-//
-// It returns why it stopped -- stop, length or abort -- and the token
-// that ended it when that token has not been fed (an end marker, or the
-// last one emitted), -1 otherwise; the context then holds pos tokens.
-func (d *dflash2) generate(lg []float32, pos, limit int, temp, topP float64, rng *rand.Rand,
-	isEnd func(int) bool, emit func(int) bool) (finish string, pending, end int) {
-	gx := d.gx
-	nCtx := gx.nCtx
-	d.rounds = 0
-	d.width.reset(temp > 0)
-	start := time.Now()
-	defer func() { d.decode = time.Since(start) }()
-	anchor := sample(lg, temp, topP, rng)
-	want := x4LogitsLast
-	if temp <= 0 {
-		want = x4LogitsArgmax
-	}
-	pick := func(out []float32) int {
-		if temp <= 0 {
-			return int(out[len(out)-1])
-		}
-		return sample(out, temp, topP, rng)
-	}
-	gen := 0
-	for {
-		// anchor is chosen but not yet fed, at position pos.
-		if isEnd(anchor) {
-			return "stop", anchor, pos
-		}
-		if gen >= limit || pos >= nCtx-1 {
-			return "length", -1, pos
-		}
-		if !emit(anchor) {
-			return "abort", -1, pos
-		}
-		gen++
-		if gen >= limit {
-			return "length", anchor, pos
-		}
-		if d.width.plainFor > 0 || pos+d.block > nCtx-1 {
-			// Drafting has been losing to plain steps, or the block would
-			// run past the context: take one step.
-			anchor = pick(d.pass([]int{anchor}, pos, want))
-			pos++
-			if d.width.plainFor > 0 {
-				d.width.plainFor--
-			}
-			continue
-		}
-		props := d.propose(anchor, pos)
-		props = props[:d.width.choose(d.conf)]
-		block := append([]int{anchor}, props...)
-		good, next := 0, -1
-		if temp <= 0 {
-			am := gx.run(block, pos, x4LogitsArgmax, true)
-			for good < len(props) && props[good] == int(am[good]) {
-				good++
-			}
-			next = int(am[good])
-		} else {
-			all := gx.run(block, pos, x4LogitsAll, true)
-			V := len(all) / len(block)
-			for ; good < len(props); good++ {
-				row := all[good*V : (good+1)*V]
-				x := props[good]
-				px := nucleusProb(row, x, temp, topP, &d.es)
-				if rng.Float64() < px {
-					continue
-				}
-				// Rejected: a draw from the target's distribution without
-				// x, by drawing again until it is not x where that is
-				// likely to come soon, and from the whole distribution
-				// otherwise.
-				if px < 0.5 {
-					for next = sample(row, temp, topP, rng); next == x; next = sample(row, temp, topP, rng) {
-					}
-				} else if px < 1 {
-					p := sampleDistribution(row, temp, topP)
-					p[x] = 0
-					for i := range p {
-						p[i] /= 1 - px
-					}
-					next = drawDistribution(p, rng)
-				} else {
-					next = sample(row, 0, 1, rng)
-				}
-				break
-			}
-			if next < 0 {
-				next = sample(all[good*V:(good+1)*V], temp, topP, rng)
-			}
-		}
-		d.width.observe(good)
-		d.width.observeRound(1 + good)
-		d.rounds++
-		// What the round keeps stops at an end marker and at the limit.
-		keep, stop := good, ""
-		for i, t := range props[:good] {
-			if isEnd(t) {
-				keep, stop = i+1, "stop"
-				break
-			}
-			if gen+i+1 >= limit {
-				keep, stop = i+1, "length"
-				break
-			}
-		}
-		gx.commit(1 + keep)
-		d.inject(pos, 1+keep)
-		pos += 1 + keep
-		for _, t := range props[:keep] {
-			if isEnd(t) {
-				return "stop", -1, pos
-			}
-			if !emit(t) {
-				return "abort", -1, pos
-			}
-			gen++
-		}
-		if stop != "" {
-			return stop, -1, pos
-		}
-		anchor = next
-	}
 }
 
 // speculate generates n tokens greedily after prompt, from a fresh
@@ -755,127 +577,4 @@ func (d *dflash2) speculate(prompt []int, n int) ([]int, int) {
 		return true
 	})
 	return out, d.rounds
-}
-
-// adaptiveWidth picks how many of a block's proposals to verify: it
-// learns how often a proposal of a given confidence is accepted and takes
-// the width that makes the most tokens for a round's modeled cost. The
-// costs are a fixed model rather than timings, so that a decode does not
-// change with the machine's load: the width decides how the verify pass
-// batches its rows, and with it the summing order and near ties.
-type adaptiveWidth struct {
-	hits, seen [8]float64
-	rounds     int
-	sel        []float64
-	// Tokens a modeled millisecond while drafting, and how many plain
-	// steps to take before drafting again.
-	draftRate         float64
-	plainFor, backoff int
-	// What sampling adds on the host, zero for a greedy decode: a
-	// proposal's probability for each row checked, and a draw a round.
-	nucleusMs, sampleMs float64
-}
-
-// dfMaxBlock bounds the proposals a round verifies.
-const dfMaxBlock = x4MaxRows
-
-// dfVerifyMs is a target pass's cost by its rows (index rows-1) and
-// dfDraftMs a round's drafting, its commit and injection, in milliseconds
-// as measured on a Radeon 680M with Qwen4-35B-A3B UD-IQ1_S. The kernels
-// step at five rows, where the dense matmuls take eight rows a workgroup.
-var dfVerifyMs = [x4MaxRows]float64{62, 66, 74, 76, 93, 97, 102, 107, 114, 121, 127, 134, 140, 147, 153, 160}
-
-const dfDraftMs = 22.0
-
-// dfNucleusMs and dfSampleMs are what sampling adds on the host, measured
-// on a Ryzen 7 7735HS over Qwen4's 248320-token vocabulary: the target's
-// probability of one proposal, and one draw.
-const (
-	dfNucleusMs = 5.0
-	dfSampleMs  = 2.0
-)
-
-// roundMs is a drafted round's modeled cost when it verifies n proposals.
-func roundMs(n int) float64 { return dfDraftMs + dfVerifyMs[n] }
-
-// cost is a round's modeled cost when it verifies n proposals and checks
-// checked of their rows.
-func (w *adaptiveWidth) cost(n int, checked float64) float64 {
-	return roundMs(n) + w.nucleusMs*checked + w.sampleMs
-}
-
-// plainMs is a plain step's modeled cost.
-func (w *adaptiveWidth) plainMs() float64 { return dfVerifyMs[0] + w.sampleMs }
-
-// reset forgets the pace of the last decode; what it learned of the
-// proposals' acceptance stays. sampling says whether the decode ahead
-// samples, which costs a round more.
-func (w *adaptiveWidth) reset(sampling bool) {
-	w.draftRate, w.plainFor, w.backoff = 0, 0, 0
-	w.nucleusMs, w.sampleMs = 0, 0
-	if sampling {
-		w.nucleusMs, w.sampleMs = dfNucleusMs, dfSampleMs
-	}
-}
-
-// observeRound learns a drafted round's rate, and backs off to plain
-// steps while they would be faster.
-func (w *adaptiveWidth) observeRound(tokens int) {
-	r := float64(tokens) / w.cost(len(w.sel), float64(min(tokens, len(w.sel))))
-	if w.draftRate == 0 {
-		w.draftRate = r
-	} else {
-		w.draftRate = 0.8*w.draftRate + 0.2*r
-	}
-	if w.rounds < 8 {
-		return
-	}
-	if w.draftRate < 0.95/w.plainMs() {
-		w.backoff = min(max(2*w.backoff, 4), 64)
-		w.plainFor = w.backoff
-	} else {
-		w.backoff = 0
-	}
-}
-
-func (w *adaptiveWidth) bucket(p float64) int { return min(int(p*8), 7) }
-
-func (w *adaptiveWidth) choose(conf []float64) int {
-	count := len(conf)
-	if w.rounds >= 12 {
-		survival, expected := 1.0, 1.0
-		best := 1 / w.cost(0, 0)
-		count = 0
-		for i, p := range conf {
-			b := w.bucket(p)
-			// Rows checked: every one a rejection has not cut off yet.
-			checked := expected
-			survival *= (w.hits[b] + 6*p) / (w.seen[b] + 6)
-			expected += survival
-			if r := expected / w.cost(i+1, checked); r > best {
-				best, count = r, i+1
-			}
-		}
-	}
-	w.sel = append(w.sel[:0], conf[:count]...)
-	return count
-}
-
-// observe learns from a round that accepted accepted of the proposals
-// choose let through.
-func (w *adaptiveWidth) observe(accepted int) {
-	n := len(w.sel)
-	w.rounds++
-	for i := range w.hits {
-		w.hits[i] *= 0.97
-		w.seen[i] *= 0.97
-	}
-	// After the first rejection the later rows had another history.
-	for i, p := range w.sel[:min(accepted+1, n)] {
-		b := w.bucket(p)
-		w.seen[b]++
-		if i < accepted {
-			w.hits[b]++
-		}
-	}
 }
