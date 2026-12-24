@@ -12,11 +12,11 @@ func q4matvecCols(out []tensai.Float, xu []uint8, xq []uint32, sx tensai.Float, 
 	q4matvecColsGeneric(out, xu, sx, gsum, qw, scale, sm, group, cols, lo, hi)
 }
 
-func q4matmulCols4(out *tensai.Matrix, xus [][]uint8, _ [][]uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
+func q4matmulCols4(out *tensai.Matrix, xus [][]uint8, _ [][]uint32, _ []uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
 	q4matmulCols4Generic(out, xus, sxs, gsums, r0, qw, scale, sm, group, cols, lo, hi)
 }
 
-func q4matmulCols8(out *tensai.Matrix, xus [][]uint8, _ [][]uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
+func q4matmulCols8(out *tensai.Matrix, xus [][]uint8, _ [][]uint32, _ []uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
 	q4matmulCols4Generic(out, xus[:4], sxs[:4], gsums[:4], r0, qw, scale, sm, group, cols, lo, hi)
 	q4matmulCols4Generic(out, xus[4:8], sxs[4:8], gsums[4:8], r0+4, qw, scale, sm, group, cols, lo, hi)
 }
@@ -26,3 +26,7 @@ func q4matmulCols8(out *tensai.Matrix, xus [][]uint8, _ [][]uint32, sxs []tensai
 func packQuad(x []uint8) uint32 {
 	return recenter(x[0]) | recenter(x[1])<<8 | recenter(x[2])<<16 | recenter(x[3])<<24
 }
+
+// q4interleave has nothing to lay out: these kernels read the packed
+// activations a row at a time.
+func q4interleave([][]uint32) []uint32 { return nil }

@@ -282,11 +282,18 @@ func (q *Q4Matrix) MatMul(x, out *tensai.Matrix) error {
 	xqs := make([][]uint32, rows)
 	sxs := make([]tensai.Float, rows)
 	gsums := make([][]int32, rows)
-	for r := 0; r < rows; r++ {
-		xus[r], sxs[r] = quantizeActs(x.Data[r*x.Cols : (r+1)*x.Cols])
-		xqs[r] = packQuads(xus[r])
-		gsums[r] = make([]int32, groups)
-		groupSums(gsums[r], xus[r], grp)
+	prep := func(lo, hi int) {
+		for r := lo; r < hi; r++ {
+			xus[r], sxs[r] = quantizeActs(x.Data[r*x.Cols : (r+1)*x.Cols])
+			xqs[r] = packQuads(xus[r])
+			gsums[r] = make([]int32, groups)
+			groupSums(gsums[r], xus[r], grp)
+		}
+	}
+	if len(x.Data) < 1<<15 {
+		prep(0, rows)
+	} else {
+		workpool.Bulk(rows, 1, prep)
 	}
 	// See padRows8: the row tail pads to a full block over a shared
 	// scratch matrix so the weights stream once. A tail of exactly four
@@ -312,20 +319,41 @@ func (q *Q4Matrix) MatMul(x, out *tensai.Matrix) error {
 			pgs[i] = make([]int32, groups)
 		}
 	}
+	// Each block's activations in the kernels' order, the tail's last.
+	xis := make([][]uint32, (rows+7)/8)
+	block := func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			switch {
+			case i < rows/8:
+				xis[i] = q4interleave(xqs[8*i : 8*i+8])
+			case rem == 4:
+				xis[i] = q4interleave(xqs[8*i:])
+			case rem < 4:
+				xis[i] = q4interleave(pxqs[:4])
+			default:
+				xis[i] = q4interleave(pxqs)
+			}
+		}
+	}
+	if len(x.Data) < 1<<15 {
+		block(0, len(xis))
+	} else {
+		workpool.Bulk(len(xis), 1, block)
+	}
 	run := func(lo, hi int) {
 		var r int
 		for ; r+8 <= rows; r += 8 {
-			q4matmulCols8(out, xus[r:r+8], xqs[r:r+8], sxs[r:r+8], gsums[r:r+8], r, q.Q, q.Scale, q.ScaleMin, grp, q.Cols, lo, hi)
+			q4matmulCols8(out, xus[r:r+8], xqs[r:r+8], xis[r/8], sxs[r:r+8], gsums[r:r+8], r, q.Q, q.Scale, q.ScaleMin, grp, q.Cols, lo, hi)
 		}
 		switch {
 		case rem == 0:
 		case rem == 4:
-			q4matmulCols4(out, xus[r:r+4], xqs[r:r+4], sxs[r:r+4], gsums[r:r+4], r, q.Q, q.Scale, q.ScaleMin, grp, q.Cols, lo, hi)
+			q4matmulCols4(out, xus[r:r+4], xqs[r:r+4], xis[r/8], sxs[r:r+4], gsums[r:r+4], r, q.Q, q.Scale, q.ScaleMin, grp, q.Cols, lo, hi)
 		default:
 			if rem < 4 {
-				q4matmulCols4(scratch, pxus[:4], pxqs[:4], psxs[:4], pgs[:4], 0, q.Q, q.Scale, q.ScaleMin, grp, q.Cols, lo, hi)
+				q4matmulCols4(scratch, pxus[:4], pxqs[:4], xis[r/8], psxs[:4], pgs[:4], 0, q.Q, q.Scale, q.ScaleMin, grp, q.Cols, lo, hi)
 			} else {
-				q4matmulCols8(scratch, pxus, pxqs, psxs, pgs, 0, q.Q, q.Scale, q.ScaleMin, grp, q.Cols, lo, hi)
+				q4matmulCols8(scratch, pxus, pxqs, xis[r/8], psxs, pgs, 0, q.Q, q.Scale, q.ScaleMin, grp, q.Cols, lo, hi)
 			}
 			for i := 0; i < rem; i++ {
 				copy(out.Data[(r+i)*q.Cols+lo:(r+i)*q.Cols+hi], scratch.Data[i*q.Cols+lo:i*q.Cols+hi])

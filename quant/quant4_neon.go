@@ -153,7 +153,7 @@ func q4matvecCols(out []tensai.Float, xu []uint8, xq []uint32, sx tensai.Float, 
 // sixteen-byte nibble load splits into planes once and feeds four rows'
 // activation pairs, amortizing the nibble traffic fourfold; steps stay
 // outermost so both streams advance sequentially.
-func q4matmulCols4(out *tensai.Matrix, xus [][]uint8, xqs [][]uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
+func q4matmulCols4(out *tensai.Matrix, xus [][]uint8, xqs [][]uint32, _ []uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
 	quads := len(xus[0]) / 4
 	groups := len(gsums[0])
 	xq0, xq1, xq2, xq3 := xqs[0], xqs[1], xqs[2], xqs[3]
@@ -233,7 +233,11 @@ func q4matmulCols4(out *tensai.Matrix, xus [][]uint8, xqs [][]uint32, sxs []tens
 // nibble planes; that spills the register file and benchmarked even with
 // this, because the plane split the second pass repeats is three
 // instructions against the eleven every row already pays.
-func q4matmulCols8(out *tensai.Matrix, xus [][]uint8, xqs [][]uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
-	q4matmulCols4(out, xus[:4], xqs[:4], sxs[:4], gsums[:4], r0, qw, scale, sm, group, cols, lo, hi)
-	q4matmulCols4(out, xus[4:8], xqs[4:8], sxs[4:8], gsums[4:8], r0+4, qw, scale, sm, group, cols, lo, hi)
+func q4matmulCols8(out *tensai.Matrix, xus [][]uint8, xqs [][]uint32, _ []uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
+	q4matmulCols4(out, xus[:4], xqs[:4], nil, sxs[:4], gsums[:4], r0, qw, scale, sm, group, cols, lo, hi)
+	q4matmulCols4(out, xus[4:8], xqs[4:8], nil, sxs[4:8], gsums[4:8], r0+4, qw, scale, sm, group, cols, lo, hi)
 }
+
+// q4interleave has nothing to lay out: these kernels read the packed
+// activations a row at a time.
+func q4interleave([][]uint32) []uint32 { return nil }

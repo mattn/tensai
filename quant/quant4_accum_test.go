@@ -49,6 +49,21 @@ func TestQ4MatVecAccumulatorBounds(t *testing.T) {
 								t.Fatalf("column %d: got %v, want %v", i, got[i], want[i])
 							}
 						}
+						// The batched kernels fill their int16 sums twice as fast.
+						for _, batch := range []int{4, 8} {
+							xb, ob := tensai.NewMatrix(batch, rows), tensai.NewMatrix(batch, cols)
+							for r := range batch {
+								copy(xb.Data[r*rows:], x)
+							}
+							if err := q.MatMul(xb, ob); err != nil {
+								t.Fatal(err)
+							}
+							for i, v := range ob.Data {
+								if v != want[i%cols] {
+									t.Fatalf("batch %d row %d column %d: got %v, want %v", batch, i/cols, i%cols, v, want[i%cols])
+								}
+							}
+						}
 					})
 				}
 			}
