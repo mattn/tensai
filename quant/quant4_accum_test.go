@@ -11,7 +11,7 @@ import (
 // bound: 16 quads * 2 products * 15 * 63 = 30240 per int16 lane.
 // Groups larger than 64 must still use the wide accumulation path.
 func TestQ4MatVecAccumulatorBounds(t *testing.T) {
-	for _, group := range []int{16, 32, 64, 128} {
+	for _, group := range []int{16, 32, 64, 128, 256} {
 		for _, minForm := range []bool{false, true} {
 			for _, sign := range []int{-1, 0, 1} {
 				for _, nibble := range []uint8{0, 15} {
