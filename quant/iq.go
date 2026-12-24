@@ -288,7 +288,13 @@ func (q *IQMatrix) MatVec(x, out []tensai.Float) error {
 		q.iqCols(out, xs, bs, 0, q.Cols)
 		return nil
 	}
-	workpool.Run(q.Cols, 8, func(lo, hi int) { q.iqCols(out, xs, bs, lo, hi) })
+	// Not workpool.Run: its resident pool stops at four workers, which is
+	// what the int8 and int4 matvecs need to saturate memory bandwidth.
+	// The i-quant kernels are bound by their codebook lookups instead, at
+	// a few GB/s a core, so they want every core: measured on a 30B model,
+	// all of them decode 2.3x faster than four. A call takes milliseconds,
+	// so the goroutine wake Run exists to avoid does not register.
+	workpool.Bulk(q.Cols, 8, func(lo, hi int) { q.iqCols(out, xs, bs, lo, hi) })
 	return nil
 }
 
