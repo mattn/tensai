@@ -309,13 +309,35 @@ func kScaleMin(is int, q []byte) (sc, mn uint8) {
 	return q[is+4]&0x0F | q[is-4]>>6<<4, q[is+4]>>4 | q[is]>>6<<4
 }
 
+// q4kShared reports whether every super-block of a Q4_K tensor repeats
+// one scale and one min across its eight sub-groups, as Muse Glimmer's
+// INT4 files do. A tensor quantized the usual way fails on its first
+// block or so.
+func q4kShared(raw []byte) bool {
+	for ; len(raw) >= 144; raw = raw[144:] {
+		q := raw[4:16]
+		sc, mn := kScaleMin(0, q)
+		// The packing of eight equal pairs, see kScaleMin.
+		s, m, l := sc|sc>>4<<6, mn|mn>>4<<6, sc&0x0F|mn<<4
+		for i := 0; i < 4; i++ {
+			if q[i] != s || q[4+i] != m || q[8+i] != l {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // repackQ4K copies a Q4_K tensor's super-blocks — [out, in] with eight
 // 32-value sub-groups per 256, each carrying a 6-bit scale and min
 // against two f16 super-factors — into columns of a transposed Group-32
 // min-form Q4Matrix. Nibbles copy raw; the per-group scale and min pairs
 // round to packed bfloat16, the only lossy step (~0.2% on the tables).
+// A Group-256 destination keeps one pair a super-block, for tensors that
+// pass q4kShared.
 func repackQ4K(dst *quant.Q4Matrix, raw []byte, out, in, colOff int, colMap func(int) int) {
 	nb := in / 256
+	per := 256 / dst.Group
 	for r := 0; r < out; r++ {
 		j := colOff + r
 		if colMap != nil {
@@ -327,9 +349,9 @@ func repackQ4K(dst *quant.Q4Matrix, raw []byte, out, in, colOff int, colMap func
 			dmin := gguf.Float16(binary.LittleEndian.Uint16(blk[2:]))
 			scales := blk[4:16]
 			qs := blk[16:144]
-			for is := 0; is < 8; is++ {
+			for is := 0; is < per; is++ {
 				sc, mn := kScaleMin(is, scales)
-				g := b*8 + is
+				g := b*per + is
 				dst.ScaleMin[dst.TableIndex(g, j)] = quant.PackScaleMin(d*float32(sc), dmin*float32(mn))
 			}
 			for c := 0; c < 4; c++ {
@@ -1244,13 +1266,23 @@ func loadGGUF(path string, bits int, direct, keepIQ, cache bool, vlog io.Writer)
 			}
 			return qmatQ8G(dst)
 		}
-		dst := quant.NewQ4Matrix(in, total, 32, true)
-		colOff := 0
+		// One scale a super-block needs an eighth of the table, 17% less
+		// memory for a decode step to read.
+		group := 256
+		raws := make([][]byte, len(names))
 		for i, name := range names {
 			_, raw, err := g.RawTensor(name)
 			if err != nil {
 				panic(err)
 			}
+			raws[i] = raw
+			if group == 256 && !q4kShared(raw) {
+				group = 32
+			}
+		}
+		dst := quant.NewQ4Matrix(in, total, group, true)
+		colOff := 0
+		for i, raw := range raws {
 			repackQ4K(dst, raw, outs[i], in, colOff, unpermuteMap(outs[i], perms[i]))
 			colOff += outs[i]
 		}

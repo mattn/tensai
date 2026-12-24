@@ -143,7 +143,93 @@ func q4matvecCols(out []tensai.Float, xu []uint8, xq []uint32, sx tensai.Float, 
 		q4matvecColsNarrow(out, xu, xq, sx, gsum, qw, scale, sm, group, cols, lo, hi)
 		return
 	}
+	if sm != nil {
+		q4matvecColsLong(out, xu, xq, sx, gsum, qw, sm, group, cols, lo, hi)
+		return
+	}
 	q4matvecColsWide(out, xu, xq, sx, gsum, qw, scale, sm, group, cols, lo, hi)
+}
+
+// q4matvecColsLong is the asymmetric matvec for groups past 64 rows. It
+// runs q4matvecColsNarrow's loop in stretches of 16 quads, the most an
+// int16 lane holds, and widens each stretch into int32 sums, so the
+// scale table is read once a group however long the group is.
+func q4matvecColsLong(out []tensai.Float, xu []uint8, xq []uint32, sx tensai.Float, gsum []int32, qw []uint8, sm []uint32, group, cols, lo, hi int) {
+	if !simd.HasAVX2 {
+		q4matvecColsGeneric(out, xu, sx, gsum, qw, nil, sm, group, cols, lo, hi)
+		return
+	}
+	quads := len(xq)
+	groups := len(gsum)
+	vecEnd := lo + ((hi - lo) &^ 31)
+	// In memory across the loops, as in q4matvecColsNarrow.
+	var sxa [8]tensai.Float
+	for i := range sxa {
+		sxa[i] = sx
+	}
+	if vecEnd > lo {
+		mask := archsimd.BroadcastUint16x16(0x0F0F)
+		mMin := archsimd.BroadcastUint32x8(0xFFFF0000)
+		even := archsimd.BroadcastUint16x16(0x0200).AsInt8x32()
+		odd := archsimd.BroadcastUint16x16(0x0301).AsInt8x32()
+		clear(out[lo:vecEnd])
+		for jt := lo; jt < vecEnd; jt += 32 {
+			tile := qw[(jt/q4Tile)*quads*2*q4Tile:]
+			tab := sm[(jt/q4Tile)*groups*q4Tile:]
+			d0 := out[jt : jt+8 : jt+8]
+			d1 := out[jt+8 : jt+16 : jt+16]
+			d2 := out[jt+16 : jt+24 : jt+24]
+			d3 := out[jt+24 : jt+32 : jt+32]
+			for g := 0; g < groups; g++ {
+				ib := g * group / 4
+				ie := min(ib+group/4, quads)
+				var s0, s1, s2, s3 archsimd.Int32x8
+				for ; ib < ie; ib += 16 {
+					is := min(ib+16, ie)
+					var a0, a1, a2, a3 archsimd.Int16x16
+					weights := tile[ib*2*q4Tile : is*2*q4Tile]
+					for i4, x := range xq[ib:is] {
+						xp := archsimd.BroadcastUint32x8(x).AsInt8x32()
+						row := (*[2 * q4Tile]uint8)(weights[i4*2*q4Tile:])
+						xlo := xp.PermuteOrZeroGrouped(even)
+						xhi := xp.PermuteOrZeroGrouped(odd)
+						v := simd.LoadU8x32(row[:]).AsUint16x16()
+						a0 = a0.Add(v.And(mask).AsUint8x32().DotProductPairsSaturated(xlo))
+						a1 = a1.Add(v.ShiftAllRight(4).And(mask).AsUint8x32().DotProductPairsSaturated(xhi))
+						v = simd.LoadU8x32(row[32:]).AsUint16x16()
+						a2 = a2.Add(v.And(mask).AsUint8x32().DotProductPairsSaturated(xlo))
+						a3 = a3.Add(v.ShiftAllRight(4).And(mask).AsUint8x32().DotProductPairsSaturated(xhi))
+					}
+					s0 = s0.Add(a0.GetLo().ExtendToInt32()).Add(a1.GetLo().ExtendToInt32())
+					s1 = s1.Add(a0.GetHi().ExtendToInt32()).Add(a1.GetHi().ExtendToInt32())
+					s2 = s2.Add(a2.GetLo().ExtendToInt32()).Add(a3.GetLo().ExtendToInt32())
+					s3 = s3.Add(a2.GetHi().ExtendToInt32()).Add(a3.GetHi().ExtendToInt32())
+				}
+				gsf := archsimd.BroadcastInt32x8(gsum[g]).ConvertToFloat32()
+				tg := tab[g*q4Tile : (g+1)*q4Tile : (g+1)*q4Tile]
+				u := simd.LoadU32x8(tg)
+				f := s0.ConvertToFloat32().Mul(u.ShiftAllLeft(16).AsFloat32x8()).Sub(gsf.Mul(u.And(mMin).AsFloat32x8()))
+				simd.StoreF32x8(simd.LoadF32x8(d0).Add(f), d0)
+				u = simd.LoadU32x8(tg[8:])
+				f = s1.ConvertToFloat32().Mul(u.ShiftAllLeft(16).AsFloat32x8()).Sub(gsf.Mul(u.And(mMin).AsFloat32x8()))
+				simd.StoreF32x8(simd.LoadF32x8(d1).Add(f), d1)
+				u = simd.LoadU32x8(tg[16:])
+				f = s2.ConvertToFloat32().Mul(u.ShiftAllLeft(16).AsFloat32x8()).Sub(gsf.Mul(u.And(mMin).AsFloat32x8()))
+				simd.StoreF32x8(simd.LoadF32x8(d2).Add(f), d2)
+				u = simd.LoadU32x8(tg[24:])
+				f = s3.ConvertToFloat32().Mul(u.ShiftAllLeft(16).AsFloat32x8()).Sub(gsf.Mul(u.And(mMin).AsFloat32x8()))
+				simd.StoreF32x8(simd.LoadF32x8(d3).Add(f), d3)
+			}
+		}
+		sxv := simd.LoadF32x8(sxa[:])
+		for j := lo; j < vecEnd; j += 8 {
+			simd.StoreF32x8(simd.LoadF32x8(out[j:]).Mul(sxv), out[j:])
+		}
+	}
+	archsimd.ClearAVXUpperBits()
+	if vecEnd < hi {
+		q4matvecColsGeneric(out, xu, sxa[0], gsum, qw, nil, sm, group, cols, vecEnd, hi)
+	}
 }
 
 func q4matvecColsWide(out []tensai.Float, xu []uint8, xq []uint32, sx tensai.Float, gsum []int32, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
