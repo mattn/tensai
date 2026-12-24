@@ -49,8 +49,9 @@ type dfCPULayer struct {
 
 type dflash2CPU struct {
 	dfDecoder
-	m      *qwen // the target
-	net    *qwen // the draft's blocks and attention caches
+	f      *gguf.File // open while the draft is used: sel reads its mapping
+	m      *qwen      // the target
+	net    *qwen      // the draft's blocks and attention caches
 	layers []dfCPULayer
 	fc     *qmat
 	// The fused features' norm, the final norm, the selector's gate.
@@ -71,14 +72,19 @@ func newDFlash2CPU(m *qwen, path string, nCtx int) (*dflash2CPU, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The selector's tables stay in the file's mapping, so it stays open.
 	d, err := loadDFlash2CPU(m, f, nCtx)
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("dflash2: %s: %w", path, err)
 	}
-	m.tap = d.record
+	d.f, m.tap = f, d.record
 	return d, nil
+}
+
+// close releases the draft's file; the draft cannot be used after.
+func (d *dflash2CPU) close() error {
+	d.m.tap = nil
+	return d.f.Close()
 }
 
 func loadDFlash2CPU(m *qwen, f *gguf.File, nCtx int) (*dflash2CPU, error) {

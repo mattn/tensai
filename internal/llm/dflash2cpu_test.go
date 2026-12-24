@@ -178,6 +178,12 @@ func dfTestLoad(t *testing.T, d *dfTestDraft, m *qwen, nCtx int) *dflash2CPU {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows cannot delete the file while it is open.
+	t.Cleanup(func() {
+		if err := c.close(); err != nil {
+			t.Error(err)
+		}
+	})
 	return c
 }
 

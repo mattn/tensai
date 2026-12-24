@@ -138,6 +138,7 @@ type Engine struct {
 	g        *gpu.Device
 	gq       *gpuQwen
 	df       *dfDecoder
+	dfCPU    *dflash2CPU // what df runs on, when that is the CPU
 	vlog     io.Writer
 	tools    []toolDef
 	prefill  func([]int, int) []float32
@@ -434,7 +435,7 @@ func Open(o Options) (*Engine, error) {
 			return nil, err
 		}
 		fmt.Fprintf(o.Log, "loaded DFlash2 draft %s in %v\n", filepath.Base(o.DFlash), time.Since(start).Round(time.Millisecond))
-		e.df = &d.dfDecoder
+		e.df, e.dfCPU = &d.dfDecoder, d
 		e.prefill, e.step, e.reset = d.prefill, d.step, d.reset
 		return e, nil
 	}
@@ -588,6 +589,9 @@ func (e *Engine) GPUName() string {
 
 // Close releases the GPU residency, if any.
 func (e *Engine) Close() {
+	if e.dfCPU != nil {
+		e.dfCPU.close()
+	}
 	if e.g != nil {
 		e.g.Close()
 	}
