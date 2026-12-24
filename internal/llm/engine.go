@@ -99,7 +99,8 @@ type Options struct {
 	NoCache bool   // skip the gguf repack cache file
 	Draft   string // data directory of a smaller draft model (speculative decoding)
 	// DFlash is a DFlash2 draft's .gguf, for a Qwen4 target decoding on
-	// the GPU: it proposes blocks the target verifies in one pass.
+	// the GPU or a Muse Glimmer on the CPU: it proposes blocks the target
+	// verifies in one pass.
 	DFlash string
 	SpecK  int  // draft tokens per speculative step
 	Think  bool // let Qwen3-family models reason in a <think> block
@@ -136,7 +137,7 @@ type Engine struct {
 	nCtx     int
 	g        *gpu.Device
 	gq       *gpuQwen
-	df       *dflash2
+	df       *dfDecoder
 	vlog     io.Writer
 	tools    []toolDef
 	prefill  func([]int, int) []float32
@@ -416,8 +417,26 @@ func Open(o Options) (*Engine, error) {
 	e.reset = model.reset
 	e.truncate = model.truncate
 
-	if o.DFlash != "" && (!o.GPU || model.x4 == nil) {
-		return nil, fmt.Errorf("a DFlash2 draft speeds up a Qwen4 model decoding on the GPU (-gpu)")
+	if o.DFlash != "" {
+		switch {
+		case model.x4 != nil && !o.GPU:
+			return nil, fmt.Errorf("a DFlash2 draft speeds up a Qwen4 model only on the GPU (-gpu)")
+		case model.x4 == nil && o.GPU:
+			return nil, fmt.Errorf("a DFlash2 draft speeds up a %s model only on the CPU; drop -gpu", model.cfg.ModelType)
+		case model.hasDelta():
+			return nil, fmt.Errorf("%s keeps a recurrent state that cannot be rolled back, so a DFlash2 draft cannot verify against it", model.cfg.ModelType)
+		}
+	}
+	if o.DFlash != "" && !o.GPU {
+		start := time.Now()
+		d, err := newDFlash2CPU(model, o.DFlash, e.nCtx)
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(o.Log, "loaded DFlash2 draft %s in %v\n", filepath.Base(o.DFlash), time.Since(start).Round(time.Millisecond))
+		e.df = &d.dfDecoder
+		e.prefill, e.step, e.reset = d.prefill, d.step, d.reset
+		return e, nil
 	}
 	if o.GPU && model.x4 != nil {
 		g, err := gpu.Open(gpu.HighPerformance)
@@ -449,7 +468,7 @@ func Open(o Options) (*Engine, error) {
 				return nil, err
 			}
 			fmt.Fprintf(o.Log, "DFlash2 draft %s\n", filepath.Base(o.DFlash))
-			e.df = d
+			e.df = &d.dfDecoder
 			e.prefill, e.step = d.prefill, d.step
 			e.reset = func() {
 				model.reset()

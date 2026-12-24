@@ -304,6 +304,9 @@ type qwen struct {
 	qLmT   *qmat
 	normW  []float32
 	blocks []qblock
+	// tap, when set, sees the hidden rows entering each block: a DFlash2
+	// draft reads the target there.
+	tap func(layer int, x []float32)
 	// gemma4's per-layer embeddings: ple reads one token's row of the
 	// table, too large to dequantize whole, and pleIn projects the token
 	// embedding into the same space to be averaged with it.
@@ -1179,6 +1182,11 @@ func (m *qwen) attendGroup(b *qblock, q, attn []float32, kh, group, steps int, s
 	if b.window > 0 && steps > b.window {
 		start = steps - b.window
 	}
+	m.attendSpan(b, q, attn, kh, group, start, steps, scores, ws)
+}
+
+// attendSpan is attendGroup over the cached positions [start, steps).
+func (m *qwen) attendSpan(b *qblock, q, attn []float32, kh, group, start, steps int, scores, ws []float32) {
 	d := m.headSize(b)
 	qOff := kh * group * d
 	kvOff := kh * d
@@ -1533,6 +1541,9 @@ func (m *qwen) forwardBlocks(x, pe *tensai.Matrix, fromLayer, startPos int) *ten
 		qbuf, gbuf = make([]float32, w), make([]float32, w)
 	}
 	for li := fromLayer; li < len(m.blocks); li++ {
+		if m.tap != nil {
+			m.tap(li, x.Data)
+		}
 		b := &m.blocks[li]
 		// gemma4 alternates head widths from layer to layer, so the
 		// projection geometry belongs to the block rather than the model.
@@ -1851,6 +1862,9 @@ func (m *qwen) stepBlocks(x, pe []float32, fromLayer, pos int) []float32 {
 	downBuf := make([]float32, hs)
 	dim := cfg.PLEDim
 	for li := fromLayer; li < len(m.blocks); li++ {
+		if m.tap != nil {
+			m.tap(li, x)
+		}
 		b := &m.blocks[li]
 		headSz := m.headSize(b)
 		kvHeads := m.kvHeadCount(b)
