@@ -331,257 +331,138 @@ func q4matvecColsWide(out []tensai.Float, xu []uint8, xq []uint32, sx tensai.Flo
 	}
 }
 
-// q4matmulCols4 is the four-row batched form: per eight-column step each
-// sixteen-byte nibble load unpacks once and feeds four broadcast
-// activation quads, amortizing the nibble traffic fourfold; steps stay
-// outermost so both streams advance sequentially.
-func q4matmulCols4(out *tensai.Matrix, xus [][]uint8, xqs [][]uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
-	if !simd.HasAVX2 {
-		q4matmulCols4Generic(out, xus, sxs, gsums, r0, qw, scale, sm, group, cols, lo, hi)
-		return
-	}
-	quads := len(xus[0]) / 4
-	groups := len(gsums[0])
-	xq0, xq1, xq2, xq3 := xqs[0], xqs[1], xqs[2], xqs[3]
-	// Flat copies keep the folds free of nested-slice loads: one indexed
-	// read per row instead of a header chase and two bounds checks.
-	gsf := make([]tensai.Float, 4*groups)
-	gsc := make([]int32, 4*groups)
-	for r := 0; r < 4; r++ {
-		for g, v := range gsums[r] {
-			gsf[4*g+r] = tensai.Float(v)
-			gsc[4*g+r] = 8 * v
+// The batched kernels take sixteen columns at a time the way
+// q4matvecColsNarrow does: masked, a load holds its columns' rows 0 and 2,
+// shifted, rows 1 and 3, and each half multiplies a broadcast of that
+// activation pair. Both halves add into one int16 sum a column, which
+// eight quads fill at most (32*15*63 = 30240) before it widens.
+
+// q4interleave lays a block's packed activations out as the kernels read
+// them: for each quad, each row's pair (x0,x2) and pair (x1,x3), both
+// repeated to fill the word they broadcast.
+func q4interleave(xqs [][]uint32) []uint32 {
+	n := len(xqs)
+	xi := make([]uint32, 2*n*len(xqs[0]))
+	for r, xq := range xqs {
+		for i, q := range xq {
+			xi[2*(i*n+r)] = (q&0xFF | q>>8&0xFF00) * 0x10001
+			xi[2*(i*n+r)+1] = (q>>8&0xFF | q>>16&0xFF00) * 0x10001
 		}
 	}
-	vecEnd := lo + ((hi - lo) &^ 7)
-	if vecEnd > lo {
-		mLo := archsimd.BroadcastUint16x16(0x000F)
-		mHi := archsimd.BroadcastUint16x16(0x0F00)
-		mMin := archsimd.BroadcastUint32x8(0xFFFF0000)
-		ones := archsimd.BroadcastInt16x16(1)
-		o0 := out.Data[r0*cols:]
-		o1 := out.Data[(r0+1)*cols:]
-		o2 := out.Data[(r0+2)*cols:]
-		o3 := out.Data[(r0+3)*cols:]
-		for r := 0; r < 4; r++ {
-			clear(out.Data[(r0+r)*cols+lo : (r0+r)*cols+vecEnd])
-		}
-		for jt := lo; jt < vecEnd; jt += 8 {
-			tile := qw[(jt/q4Tile)*quads*2*q4Tile+(jt%q4Tile)*2:]
-			d0 := o0[jt : jt+8 : jt+8]
-			d1 := o1[jt : jt+8 : jt+8]
-			d2 := o2[jt : jt+8 : jt+8]
-			d3 := o3[jt : jt+8 : jt+8]
-			if sm != nil {
-				tab := sm[(jt/q4Tile)*groups*q4Tile+jt%q4Tile:]
-				for g := 0; g < groups; g++ {
-					ib := g * group / 4
-					ie := min(ib+group/4, quads)
-					var a0, a1, a2, a3 archsimd.Int32x8
-					for i4 := ib; i4 < ie; i4++ {
-						v := simd.LoadU8x16(tile[i4*2*q4Tile:]).ExtendToUint16()
-						pair := v.And(mLo).Or(v.ShiftAllLeft(4).And(mHi)).AsUint8x32()
-						a0 = a0.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq0[i4]).AsInt8x32()).DotProductPairs(ones))
-						a1 = a1.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq1[i4]).AsInt8x32()).DotProductPairs(ones))
-						a2 = a2.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq2[i4]).AsInt8x32()).DotProductPairs(ones))
-						a3 = a3.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq3[i4]).AsInt8x32()).DotProductPairs(ones))
-					}
-					u := simd.LoadU32x8(tab[g*q4Tile:])
-					sc := u.ShiftAllLeft(16).AsFloat32x8()
-					mn := u.And(mMin).AsFloat32x8()
-					gr := gsf[4*g : 4*g+4 : 4*g+4]
-					f := a0.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[0]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d0).Add(f), d0)
-					f = a1.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[1]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d1).Add(f), d1)
-					f = a2.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[2]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d2).Add(f), d2)
-					f = a3.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[3]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d3).Add(f), d3)
-				}
-			} else {
-				tab := scale[(jt/q4Tile)*groups*q4Tile+jt%q4Tile:]
-				for g := 0; g < groups; g++ {
-					ib := g * group / 4
-					ie := min(ib+group/4, quads)
-					var a0, a1, a2, a3 archsimd.Int32x8
-					for i4 := ib; i4 < ie; i4++ {
-						v := simd.LoadU8x16(tile[i4*2*q4Tile:]).ExtendToUint16()
-						pair := v.And(mLo).Or(v.ShiftAllLeft(4).And(mHi)).AsUint8x32()
-						a0 = a0.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq0[i4]).AsInt8x32()).DotProductPairs(ones))
-						a1 = a1.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq1[i4]).AsInt8x32()).DotProductPairs(ones))
-						a2 = a2.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq2[i4]).AsInt8x32()).DotProductPairs(ones))
-						a3 = a3.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq3[i4]).AsInt8x32()).DotProductPairs(ones))
-					}
-					sc := simd.LoadF32x8(tab[g*q4Tile:])
-					gr := gsc[4*g : 4*g+4 : 4*g+4]
-					f := a0.Sub(archsimd.BroadcastInt32x8(gr[0])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d0).Add(f), d0)
-					f = a1.Sub(archsimd.BroadcastInt32x8(gr[1])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d1).Add(f), d1)
-					f = a2.Sub(archsimd.BroadcastInt32x8(gr[2])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d2).Add(f), d2)
-					f = a3.Sub(archsimd.BroadcastInt32x8(gr[3])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d3).Add(f), d3)
-				}
-			}
-		}
-		for r := 0; r < 4; r++ {
-			sxv := archsimd.BroadcastFloat32x8(sxs[r])
-			o := out.Data[(r0+r)*cols:]
-			for j := lo; j < vecEnd; j += 8 {
-				simd.StoreF32x8(simd.LoadF32x8(o[j:]).Mul(sxv), o[j:])
-			}
-		}
+	return xi
+}
+
+// q4acc4 and q4acc8 add n quads' products for sixteen columns and four or
+// eight rows into acc, sixteen sums a row; w steps a whole tile's quad at
+// a time and xi is q4interleave's. They are assembly because the compiler
+// moves a pass's sixteen broadcast loads to its top, runs out of
+// registers and spills them with legacy SSE stores, which made the
+// eight-row loop fifteen times slower.
+//
+//go:noescape
+func q4acc4(w *uint8, xi *uint32, n int, acc *int32)
+
+//go:noescape
+func q4acc8(w *uint8, xi *uint32, n int, acc *int32)
+
+// q4foldMin adds rows*16 group sums into out, whose rows are stride
+// floats apart, by the asymmetric table's sixteen entries at sm and each
+// row's activation sum in gs; q4foldSym is the symmetric form, corr eight
+// times each row's activation sum. They clear acc for the next group.
+//
+//go:noescape
+func q4foldMin(acc *int32, sm *uint32, gs, out *tensai.Float, stride, rows int)
+
+//go:noescape
+func q4foldSym(acc *int32, scale *tensai.Float, corr *int32, out *tensai.Float, stride, rows int)
+
+func q4matmulCols4(out *tensai.Matrix, xus [][]uint8, _ [][]uint32, xi []uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
+	vecEnd := lo
+	if simd.HasAVX2 {
+		vecEnd = q4matmulRows(out, 4, xi, sxs, gsums, r0, qw, scale, sm, group, cols, lo, hi)
 	}
-	archsimd.ClearAVXUpperBits()
 	if vecEnd < hi {
 		q4matmulCols4Generic(out, xus, sxs, gsums, r0, qw, scale, sm, group, cols, vecEnd, hi)
 	}
 }
 
-// q4matmulCols8 is the eight-row batched body: one nibble unpack and one
-// scale-table fold feed eight output rows, halving both against the
-// four-row kernel while the multiplies stay one broadcast and two madds
-// per row. The eight Int32x8 accumulators plus the unpack temporaries
-// still fit the sixteen-register file — named variables only, flat
-// tables, hoisted row slices (the spill traps notes on the four-row
-// kernel apply verbatim).
-func q4matmulCols8(out *tensai.Matrix, xus [][]uint8, xqs [][]uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
-	if !simd.HasAVX2 {
-		q4matmulCols4Generic(out, xus[:4], sxs[:4], gsums[:4], r0, qw, scale, sm, group, cols, lo, hi)
-		q4matmulCols4Generic(out, xus[4:8], sxs[4:8], gsums[4:8], r0+4, qw, scale, sm, group, cols, lo, hi)
-		return
+func q4matmulCols8(out *tensai.Matrix, xus [][]uint8, _ [][]uint32, xi []uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) {
+	vecEnd := lo
+	if simd.HasAVX2 {
+		vecEnd = q4matmulRows(out, 8, xi, sxs, gsums, r0, qw, scale, sm, group, cols, lo, hi)
 	}
-	quads := len(xus[0]) / 4
-	groups := len(gsums[0])
-	xq0, xq1, xq2, xq3 := xqs[0], xqs[1], xqs[2], xqs[3]
-	xq4, xq5, xq6, xq7 := xqs[4], xqs[5], xqs[6], xqs[7]
-	gsf := make([]tensai.Float, 8*groups)
-	gsc := make([]int32, 8*groups)
-	for r := 0; r < 8; r++ {
-		for g, v := range gsums[r] {
-			gsf[8*g+r] = tensai.Float(v)
-			gsc[8*g+r] = 8 * v
-		}
-	}
-	vecEnd := lo + ((hi - lo) &^ 7)
-	if vecEnd > lo {
-		mLo := archsimd.BroadcastUint16x16(0x000F)
-		mHi := archsimd.BroadcastUint16x16(0x0F00)
-		ones := archsimd.BroadcastInt16x16(1)
-		o0 := out.Data[r0*cols:]
-		o1 := out.Data[(r0+1)*cols:]
-		o2 := out.Data[(r0+2)*cols:]
-		o3 := out.Data[(r0+3)*cols:]
-		o4 := out.Data[(r0+4)*cols:]
-		o5 := out.Data[(r0+5)*cols:]
-		o6 := out.Data[(r0+6)*cols:]
-		o7 := out.Data[(r0+7)*cols:]
-		for r := 0; r < 8; r++ {
-			clear(out.Data[(r0+r)*cols+lo : (r0+r)*cols+vecEnd])
-		}
-		for jt := lo; jt < vecEnd; jt += 8 {
-			tile := qw[(jt/q4Tile)*quads*2*q4Tile+(jt%q4Tile)*2:]
-			d0 := o0[jt : jt+8 : jt+8]
-			d1 := o1[jt : jt+8 : jt+8]
-			d2 := o2[jt : jt+8 : jt+8]
-			d3 := o3[jt : jt+8 : jt+8]
-			d4 := o4[jt : jt+8 : jt+8]
-			d5 := o5[jt : jt+8 : jt+8]
-			d6 := o6[jt : jt+8 : jt+8]
-			d7 := o7[jt : jt+8 : jt+8]
-			if sm != nil {
-				tab := sm[(jt/q4Tile)*groups*q4Tile+jt%q4Tile:]
-				for g := 0; g < groups; g++ {
-					ib := g * group / 4
-					ie := min(ib+group/4, quads)
-					var a0, a1, a2, a3, a4, a5, a6, a7 archsimd.Int32x8
-					for i4 := ib; i4 < ie; i4++ {
-						v := simd.LoadU8x16(tile[i4*2*q4Tile:]).ExtendToUint16()
-						pair := v.And(mLo).Or(v.ShiftAllLeft(4).And(mHi)).AsUint8x32()
-						a0 = a0.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq0[i4]).AsInt8x32()).DotProductPairs(ones))
-						a1 = a1.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq1[i4]).AsInt8x32()).DotProductPairs(ones))
-						a2 = a2.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq2[i4]).AsInt8x32()).DotProductPairs(ones))
-						a3 = a3.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq3[i4]).AsInt8x32()).DotProductPairs(ones))
-						a4 = a4.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq4[i4]).AsInt8x32()).DotProductPairs(ones))
-						a5 = a5.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq5[i4]).AsInt8x32()).DotProductPairs(ones))
-						a6 = a6.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq6[i4]).AsInt8x32()).DotProductPairs(ones))
-						a7 = a7.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq7[i4]).AsInt8x32()).DotProductPairs(ones))
-					}
-					u := simd.LoadU32x8(tab[g*q4Tile:])
-					sc := u.ShiftAllLeft(16).AsFloat32x8()
-					mn := u.And(archsimd.BroadcastUint32x8(0xFFFF0000)).AsFloat32x8()
-					gr := gsf[8*g : 8*g+8 : 8*g+8]
-					f := a0.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[0]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d0).Add(f), d0)
-					f = a1.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[1]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d1).Add(f), d1)
-					f = a2.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[2]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d2).Add(f), d2)
-					f = a3.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[3]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d3).Add(f), d3)
-					f = a4.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[4]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d4).Add(f), d4)
-					f = a5.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[5]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d5).Add(f), d5)
-					f = a6.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[6]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d6).Add(f), d6)
-					f = a7.ConvertToFloat32().Mul(sc).Sub(archsimd.BroadcastFloat32x8(gr[7]).Mul(mn))
-					simd.StoreF32x8(simd.LoadF32x8(d7).Add(f), d7)
-				}
-			} else {
-				tab := scale[(jt/q4Tile)*groups*q4Tile+jt%q4Tile:]
-				for g := 0; g < groups; g++ {
-					ib := g * group / 4
-					ie := min(ib+group/4, quads)
-					var a0, a1, a2, a3, a4, a5, a6, a7 archsimd.Int32x8
-					for i4 := ib; i4 < ie; i4++ {
-						v := simd.LoadU8x16(tile[i4*2*q4Tile:]).ExtendToUint16()
-						pair := v.And(mLo).Or(v.ShiftAllLeft(4).And(mHi)).AsUint8x32()
-						a0 = a0.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq0[i4]).AsInt8x32()).DotProductPairs(ones))
-						a1 = a1.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq1[i4]).AsInt8x32()).DotProductPairs(ones))
-						a2 = a2.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq2[i4]).AsInt8x32()).DotProductPairs(ones))
-						a3 = a3.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq3[i4]).AsInt8x32()).DotProductPairs(ones))
-						a4 = a4.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq4[i4]).AsInt8x32()).DotProductPairs(ones))
-						a5 = a5.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq5[i4]).AsInt8x32()).DotProductPairs(ones))
-						a6 = a6.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq6[i4]).AsInt8x32()).DotProductPairs(ones))
-						a7 = a7.Add(pair.DotProductPairsSaturated(archsimd.BroadcastUint32x8(xq7[i4]).AsInt8x32()).DotProductPairs(ones))
-					}
-					sc := simd.LoadF32x8(tab[g*q4Tile:])
-					gr := gsc[8*g : 8*g+8 : 8*g+8]
-					f := a0.Sub(archsimd.BroadcastInt32x8(gr[0])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d0).Add(f), d0)
-					f = a1.Sub(archsimd.BroadcastInt32x8(gr[1])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d1).Add(f), d1)
-					f = a2.Sub(archsimd.BroadcastInt32x8(gr[2])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d2).Add(f), d2)
-					f = a3.Sub(archsimd.BroadcastInt32x8(gr[3])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d3).Add(f), d3)
-					f = a4.Sub(archsimd.BroadcastInt32x8(gr[4])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d4).Add(f), d4)
-					f = a5.Sub(archsimd.BroadcastInt32x8(gr[5])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d5).Add(f), d5)
-					f = a6.Sub(archsimd.BroadcastInt32x8(gr[6])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d6).Add(f), d6)
-					f = a7.Sub(archsimd.BroadcastInt32x8(gr[7])).ConvertToFloat32().Mul(sc)
-					simd.StoreF32x8(simd.LoadF32x8(d7).Add(f), d7)
-				}
-			}
-		}
-		for r := 0; r < 8; r++ {
-			sxv := archsimd.BroadcastFloat32x8(sxs[r])
-			o := out.Data[(r0+r)*cols:]
-			for j := lo; j < vecEnd; j += 8 {
-				simd.StoreF32x8(simd.LoadF32x8(o[j:]).Mul(sxv), o[j:])
-			}
-		}
-	}
-	archsimd.ClearAVXUpperBits()
 	if vecEnd < hi {
 		q4matmulCols4Generic(out, xus[:4], sxs[:4], gsums[:4], r0, qw, scale, sm, group, cols, vecEnd, hi)
 		q4matmulCols4Generic(out, xus[4:8], sxs[4:8], gsums[4:8], r0+4, qw, scale, sm, group, cols, vecEnd, hi)
 	}
+}
+
+// q4matmulRows runs a block of four or eight rows over the columns from
+// lo that fill whole sixteens and returns where it stopped. lo starts a
+// tile. A group's two halves of a tile run back to back, so its nibbles
+// stream from memory once and the second half reads them from L1.
+func q4matmulRows(out *tensai.Matrix, rows int, xi []uint32, sxs []tensai.Float, gsums [][]int32, r0 int, qw []uint8, scale []tensai.Float, sm []uint32, group, cols, lo, hi int) int {
+	vecEnd := lo + (hi-lo)&^15
+	if vecEnd == lo {
+		return lo
+	}
+	groups := len(gsums[0])
+	quads := len(xi) / (2 * rows)
+	for r := 0; r < rows; r++ {
+		clear(out.Data[(r0+r)*cols+lo : (r0+r)*cols+vecEnd])
+	}
+	// Every group's correction for every row, side by side.
+	var gsf []tensai.Float
+	var corr []int32
+	if sm != nil {
+		gsf = make([]tensai.Float, rows*groups)
+	} else {
+		corr = make([]int32, rows*groups)
+	}
+	for r, gsum := range gsums[:rows] {
+		for g, v := range gsum {
+			if sm != nil {
+				gsf[g*rows+r] = tensai.Float(v)
+			} else {
+				corr[g*rows+r] = 8 * v
+			}
+		}
+	}
+	var acc [128]int32
+	for jt := lo; jt < vecEnd; jt += q4Tile {
+		tile := qw[(jt/q4Tile)*quads*2*q4Tile:]
+		for g := 0; g < groups; g++ {
+			ib := g * group / 4
+			ie := min(ib+group/4, quads)
+			for j := jt; j < min(jt+q4Tile, vecEnd); j += 16 {
+				// The assembly checks no bounds: these slices are what it reads
+				// and writes.
+				w := tile[ib*2*q4Tile+(j-jt)*2 : (ie-1)*2*q4Tile+(j-jt)*2+32]
+				xs := xi[2*rows*ib : 2*rows*ie]
+				if rows == 8 {
+					q4acc8(&w[0], &xs[0], ie-ib, &acc[0])
+				} else {
+					q4acc4(&w[0], &xs[0], ie-ib, &acc[0])
+				}
+				at := ((jt/q4Tile)*groups+g)*q4Tile + j - jt
+				o := out.Data[r0*cols+j : (r0+rows-1)*cols+j+16]
+				if sm != nil {
+					q4foldMin(&acc[0], &sm[at : at+16][0], &gsf[g*rows], &o[0], cols, rows)
+				} else {
+					q4foldSym(&acc[0], &scale[at : at+16][0], &corr[g*rows], &o[0], cols, rows)
+				}
+			}
+		}
+	}
+	for r := 0; r < rows; r++ {
+		sxv := archsimd.BroadcastFloat32x8(sxs[r])
+		o := out.Data[(r0+r)*cols:]
+		for j := lo; j < vecEnd; j += 8 {
+			simd.StoreF32x8(simd.LoadF32x8(o[j:]).Mul(sxv), o[j:])
+		}
+	}
+	archsimd.ClearAVXUpperBits()
+	return vecEnd
 }
 
 // packQuad packs a re-centered activation quad in weight-layout order:

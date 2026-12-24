@@ -1,6 +1,7 @@
 package quant
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"testing"
@@ -310,21 +311,27 @@ func TestQuantizeActsAgree(t *testing.T) {
 // Group-32 form GGUF's Q4_K repacks into — the shape a Q4_K_M prefill
 // actually runs.
 func BenchmarkQ4PrefillMinForm(b *testing.B) {
-	rng := rand.New(rand.NewPCG(52, 0))
-	q := NewQ4Matrix(1536, 8960, 32, true)
-	for i := range q.Q {
-		q.Q[i] = uint8(rng.IntN(256))
-	}
-	for i := range q.ScaleMin {
-		q.ScaleMin[i] = PackScaleMin(0.01, 0.2)
-	}
-	x := tensai.RandomMatrix(64, 1536, rng)
-	out := tensai.NewMatrix(64, 8960)
-	b.SetBytes(int64(64 * 1536 * 8960))
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := q.MatMul(x, out); err != nil {
-			b.Fatal(err)
+	for _, group := range []int{32, 256} {
+		for _, rows := range []int{4, 8, 64} {
+			b.Run(fmt.Sprintf("group%d/rows%d", group, rows), func(b *testing.B) {
+				rng := rand.New(rand.NewPCG(52, 0))
+				q := NewQ4Matrix(1536, 8960, group, true)
+				for i := range q.Q {
+					q.Q[i] = uint8(rng.IntN(256))
+				}
+				for i := range q.ScaleMin {
+					q.ScaleMin[i] = PackScaleMin(0.01, 0.2)
+				}
+				x := tensai.RandomMatrix(rows, 1536, rng)
+				out := tensai.NewMatrix(rows, 8960)
+				b.SetBytes(int64(rows * 1536 * 8960))
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if err := q.MatMul(x, out); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 		}
 	}
 }
