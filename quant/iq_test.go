@@ -153,8 +153,8 @@ func TestIQMatVec(t *testing.T) {
 			}
 		}
 		// The batched form agrees with row-by-row matvecs, bit for bit:
-		// nine rows are two batches of four (iqCol4) and one left over.
-		const batch = 9
+		// 21 rows are a full batch of iqBatch and a short one.
+		const batch = iqBatch + 5
 		xm := tensai.NewMatrix(batch, rows)
 		for i := range xm.Data {
 			xm.Data[i] = tensai.Float(rng.NormFloat64())

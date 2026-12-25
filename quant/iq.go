@@ -259,10 +259,14 @@ func iqColGeneric(t uint32, row []byte, bb int, xs []int8, bs []tensai.Float) te
 	return sum
 }
 
+// iqBatch is the most activation rows one decode of a block serves; it
+// bounds the kernels' per-row accumulators.
+const iqBatch = 16
+
 // iqCols fills out[lo:hi] for one activation row.
 func (q *IQMatrix) iqCols(out []tensai.Float, xs []int8, bs []tensai.Float, lo, hi int) {
 	nb := q.Rows / 256
-	dsc := make([]uint32, nb)
+	dsc := make([]uint32, 2*nb)
 	base := 0
 	for _, p := range q.Parts {
 		a, z := max(lo, base), min(hi, base+p.Cols)
@@ -298,38 +302,27 @@ func (q *IQMatrix) MatVec(x, out []tensai.Float) error {
 	return nil
 }
 
-// iqCols4 fills out[lo:hi] of rows r..r+3 of a batch: xs, bs and out
-// hold the whole batch, row-major.
-func (q *IQMatrix) iqCols4(out []tensai.Float, xs []int8, bs []tensai.Float, r, lo, hi int) {
+// iqColsRows fills out[lo:hi] of n <= iqBatch rows starting at row r of
+// a batch: xs, bs and out hold the whole batch, row-major.
+func (q *IQMatrix) iqColsRows(out []tensai.Float, xs []int8, bs []tensai.Float, r, n, lo, hi int) {
 	nb := q.Rows / 256
-	var xr [4][]int8
-	var br [4][]tensai.Float
-	var dsc [4][]uint32
-	scratch := make([]uint32, 4*nb)
-	for i := range 4 {
-		xr[i] = xs[(r+i)*q.Rows : (r+i+1)*q.Rows]
-		br[i] = bs[(r+i)*nb : (r+i+1)*nb]
-		dsc[i] = scratch[i*nb : (i+1)*nb]
-	}
-	var o [4]tensai.Float
+	dsc := make([]uint32, (n+1)*nb)
+	xr, br := xs[r*q.Rows:(r+n)*q.Rows], bs[r*nb:(r+n)*nb]
 	base := 0
 	for _, p := range q.Parts {
 		a, z := max(lo, base), min(hi, base+p.Cols)
 		bb := IQBlockBytes(p.Type)
 		rb := nb * bb
 		for j := a; j < z; j++ {
-			iqCol4(p.Type, p.Data[(j-base)*rb:(j-base+1)*rb], bb, &xr, &br, &dsc, &o)
-			for i := range 4 {
-				out[(r+i)*q.Cols+j] = o[i]
-			}
+			iqColRows(p.Type, p.Data[(j-base)*rb:(j-base+1)*rb], bb, xr, q.Rows, br, n, dsc, out[r*q.Cols+j:], q.Cols)
 		}
 		base += p.Cols
 	}
 }
 
 // MatMul computes out = x @ Q for a batch of activation rows. Each row
-// quantizes once, and every output decodes its blocks once per four rows
-// (iqCol4); the rows a batch has past a multiple of four go one by one.
+// quantizes once, and every block of weights decodes once per iqBatch
+// rows, which then all take their products from it.
 func (q *IQMatrix) MatMul(x, out *tensai.Matrix) error {
 	if x.Cols != q.Rows || out.Rows != x.Rows || out.Cols != q.Cols {
 		return fmt.Errorf("tensai: i-quant matmul shape mismatch: x %dx%d out %dx%d, want %dx%d",
@@ -342,12 +335,8 @@ func (q *IQMatrix) MatMul(x, out *tensai.Matrix) error {
 		iqActs(x.Data[r*q.Rows:(r+1)*q.Rows], xs[r*q.Rows:(r+1)*q.Rows], bs[r*nb:(r+1)*nb])
 	}
 	run := func(lo, hi int) {
-		r := 0
-		for ; r+4 <= x.Rows; r += 4 {
-			q.iqCols4(out.Data, xs, bs, r, lo, hi)
-		}
-		for ; r < x.Rows; r++ {
-			q.iqCols(out.Data[r*q.Cols:(r+1)*q.Cols], xs[r*q.Rows:(r+1)*q.Rows], bs[r*nb:(r+1)*nb], lo, hi)
+		for r := 0; r < x.Rows; r += iqBatch {
+			q.iqColsRows(out.Data, xs, bs, r, min(iqBatch, x.Rows-r), lo, hi)
 		}
 	}
 	if matvecWorkerCount(q.Cols, q.Rows) == 1 {

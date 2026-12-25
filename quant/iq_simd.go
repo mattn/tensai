@@ -12,212 +12,94 @@ import (
 	"github.com/mattn/tensai/internal/simd"
 )
 
-// AVX2 kernels for IQMatrix, one per type, each walking a whole output's
-// blocks so the call costs once per column. Every 32 weights become one
-// Int8x32 and meet their 32 activations in VPMADDUBSW, which needs one
-// unsigned operand: the codebook magnitudes are that operand as they
-// stand, and their signs move onto the activations with VPSIGNB, the way
-// llama.cpp's kernels do it. A VPMADDWD against ones then leaves eight
-// int32 lanes of four weights each, and each lane takes its float factor
-// there, which is how the formats with a scale per 16 weights cost
-// nothing extra.
+// AVX2 kernels for IQMatrix. Every 32 weights become one Int8x32 and meet
+// their 32 activations in VPMADDUBSW, which needs one unsigned operand:
+// the codebook magnitudes are that operand as they stand, and their signs
+// move onto the activations with VPSIGNB, the way llama.cpp's kernels do
+// it. A VPMADDWD against the sub-scales then leaves eight int32 lanes of
+// four weights each, already scaled, which is how the formats with a scale
+// per 16 weights cost nothing extra.
+//
+// Decoding the weights - codebook lookups, sign bits, sub-scales - is most
+// of what a column costs, and it is the same work for every activation row
+// a column meets. So a block of 256 weights decodes once into an iqBlk, in
+// L1, and every row of a batch takes its dot products from there: a prompt
+// pays for one decode per block, however many tokens it has, and a single
+// row (decode, MatVec) runs the very same loop with a batch of one, which
+// keeps the two bit for bit equal.
+//
+// The sub-scales are small integers (IQ4_XS's run -32..31), and a block's
+// eight sub-blocks sum as integers: one conversion and one FMA a block. An
+// int32 lane holds four products a sub-block, so a block's sum stays under
+// 8 x 4 x 127 x 127 x 32 < 2^24 (IQ4_XS, the widest), where float32 is
+// still exact.
 //
 // No scalar float arithmetic happens between vector instructions: Go
 // compiles it to legacy SSE, which with the upper halves of the ymm
 // registers live merges into them and chains every iteration behind the
 // last (it cost a factor of fifteen here). Each block's float factor is
 // therefore computed in a scalar pass first, after a VZEROUPPER, and the
-// vector loop reads it back as bits; sub-block scales stay integers until
-// a vector conversion.
+// vector loop reads it back as bits.
 
-func iqCol(t uint32, row []byte, bb int, xs []int8, bs []tensai.Float, dsc []uint32) tensai.Float {
-	if !simd.HasAVX2 {
-		return iqColGeneric(t, row, bb, xs, bs)
-	}
-	archsimd.ClearAVXUpperBits()
-	iqFactors(t, row, bb, bs, dsc)
-	nb := len(bs)
-	var acc archsimd.Float32x8
-	switch t {
-	case IQ1S:
-		acc = iqColIQ1S(row, xs, dsc[:nb])
-	case IQ1M:
-		acc = iqColIQ1M(row, xs, dsc[:nb])
-	case IQ2XXS:
-		acc = iqColIQ2XXS(row, xs, dsc[:nb])
-	case IQ2XS:
-		acc = iqColIQ2XS(row, xs, dsc[:nb])
-	case IQ2S:
-		acc = iqColIQ2S(row, xs, dsc[:nb])
-	case IQ3XXS:
-		acc = iqColIQ3XXS(row, xs, dsc[:nb])
-	case IQ3S:
-		acc = iqColIQ3S(row, xs, dsc[:nb])
-	case IQ4XS:
-		acc = iqColIQ4XS(row, xs, dsc[:nb])
-	}
-	return iqSum(acc)
+// iqBlk is one 256-weight block decoded for the dot loop: per 32 weights,
+// the unsigned magnitudes, the multipliers that carry the weights' signs
+// onto the activations (VPSIGNB: -1, or +1), and the sub-scale of each
+// int16 lane VPMADDWD reads.
+type iqBlk struct {
+	mag [8]archsimd.Uint8x32
+	sgn [8]archsimd.Int8x32
+	sc  [8]archsimd.Int16x16
 }
 
-// iqSum adds the eight lanes the way every kernel's result is read.
+func iqCol(t uint32, row []byte, bb int, xs []int8, bs []tensai.Float, dsc []uint32) tensai.Float {
+	var out [1]tensai.Float
+	iqColRows(t, row, bb, xs, len(xs), bs, 1, dsc, out[:], 1)
+	return out[0]
+}
+
+// iqColRows computes one output for n <= iqBatch activation rows: xs holds
+// the rows, k int8s each, and bs their scales, k/256 a row; row r's result
+// goes to out[r*stride]. dsc is scratch for (n+1)*k/256 factors.
+func iqColRows(t uint32, row []byte, bb int, xs []int8, k int, bs []tensai.Float, n int, dsc []uint32, out []tensai.Float, stride int) {
+	nb := k / 256
+	if !simd.HasAVX2 {
+		for r := 0; r < n; r++ {
+			out[r*stride] = iqColGeneric(t, row, bb, xs[r*k:(r+1)*k], bs[r*nb:(r+1)*nb])
+		}
+		return
+	}
+	archsimd.ClearAVXUpperBits()
+	// The scalar pass: the blocks' d decode once, then each row's factors.
+	ds := dsc[n*nb : (n+1)*nb]
+	kc := iqScales(t, row, bb, ds)
+	for r := 0; r < n; r++ {
+		iqCombine(ds, kc, bs[r*nb:(r+1)*nb], dsc[r*nb:(r+1)*nb])
+	}
+	var acc [iqBatch]archsimd.Float32x8
+	var d iqBlk
+	for b := 0; b < nb; b++ {
+		iqDecodeBlk(t, row[b*bb:b*bb+bb], &d)
+		for r := 0; r < n; r++ {
+			x := xs[r*k+256*b : r*k+256*b+256]
+			var p archsimd.Int32x8
+			for ib := 0; ib < 8; ib++ {
+				sx := simd.MulSignI8x32(simd.LoadI8x32(x[32*ib:]), d.sgn[ib])
+				p = p.Add(d.mag[ib].DotProductPairsSaturated(sx).DotProductPairs(d.sc[ib]))
+			}
+			acc[r] = p.ConvertToFloat32().MulAdd(factor(dsc[r*nb+b]), acc[r])
+		}
+	}
+	for r := 0; r < n; r++ {
+		out[r*stride] = iqSum(acc[r])
+	}
+}
+
+// iqSum adds the eight lanes the way every result is read.
 func iqSum(acc archsimd.Float32x8) tensai.Float {
 	var s [8]float32
 	simd.StoreF32x8(acc, s[:])
 	archsimd.ClearAVXUpperBits()
 	return (s[0] + s[1]) + (s[2] + s[3]) + (s[4] + s[5]) + (s[6] + s[7])
-}
-
-// iqCol4 is iqCol for four activation rows at once. A prompt's rows all
-// meet the same weights, and decoding them - the codebook lookups and
-// the sign tables, most of what a column costs - is the same work for
-// each row, so every 32 weights decode once here and go to all four.
-// Each row's arithmetic is iqCol's, in the same order, so the results
-// match it bit for bit.
-func iqCol4(t uint32, row []byte, bb int, xs *[4][]int8, bs *[4][]tensai.Float, dsc *[4][]uint32, out *[4]tensai.Float) {
-	if !simd.HasAVX2 {
-		for r := range 4 {
-			out[r] = iqColGeneric(t, row, bb, xs[r], bs[r])
-		}
-		return
-	}
-	archsimd.ClearAVXUpperBits()
-	nb := len(bs[0])
-	// The blocks' d decode once, into row 0's scratch, which takes its own
-	// factors last.
-	k := iqScales(t, row, bb, dsc[0][:nb])
-	for r := 3; r >= 0; r-- {
-		iqCombine(dsc[0], k, bs[r], dsc[r])
-	}
-	x0, x1, x2, x3 := xs[0], xs[1], xs[2], xs[3]
-	d0, d1, d2, d3 := dsc[0][:nb], dsc[1][:nb], dsc[2][:nb], dsc[3][:nb]
-	ones := archsimd.BroadcastInt16x16(1)
-	var a0, a1, a2, a3 archsimd.Float32x8
-	for b := 0; b < nb; b++ {
-		blk := row[b*bb : b*bb+bb]
-		var p0, p1, p2, p3 archsimd.Float32x8
-		for ib := 0; ib < 8; ib++ {
-			mag, sg, sc := iqSub(t, blk, ib)
-			o := 256*b + 32*ib
-			p0 = dotMag(mag, simd.MulSignI8x32(simd.LoadI8x32(x0[o:]), sg), ones).ConvertToFloat32().MulAdd(sc, p0)
-			p1 = dotMag(mag, simd.MulSignI8x32(simd.LoadI8x32(x1[o:]), sg), ones).ConvertToFloat32().MulAdd(sc, p1)
-			p2 = dotMag(mag, simd.MulSignI8x32(simd.LoadI8x32(x2[o:]), sg), ones).ConvertToFloat32().MulAdd(sc, p2)
-			p3 = dotMag(mag, simd.MulSignI8x32(simd.LoadI8x32(x3[o:]), sg), ones).ConvertToFloat32().MulAdd(sc, p3)
-		}
-		a0 = p0.MulAdd(factor(d0[b]), a0)
-		a1 = p1.MulAdd(factor(d1[b]), a1)
-		a2 = p2.MulAdd(factor(d2[b]), a2)
-		a3 = p3.MulAdd(factor(d3[b]), a3)
-	}
-	out[0] = iqSum(a0)
-	out[1] = iqSum(a1)
-	out[2] = iqSum(a2)
-	out[3] = iqSum(a3)
-}
-
-// iqSub decodes sub-block ib of blk the way the type's iqCol kernel does:
-// the unsigned magnitudes, what moves the weights' signs onto the
-// activations, and the sub-scale per lane. The formats the kernels dot as
-// signed weights w give |w| and w, which is what dotSigned does with them.
-func iqSub(t uint32, blk []byte, ib int) (archsimd.Uint8x32, archsimd.Int8x32, archsimd.Float32x8) {
-	switch t {
-	case IQ1S:
-		qh := binary.LittleEndian.Uint16(blk[34+2*ib:])
-		q := blk[2+4*ib : 6+4*ib]
-		g := u64x4(iqtab.IQ1SGrid[(uint16(q[0])|qh<<8&0x700)&2047],
-			iqtab.IQ1SGrid[(uint16(q[1])|qh<<5&0x700)&2047],
-			iqtab.IQ1SGrid[(uint16(q[2])|qh<<2&0x700)&2047],
-			iqtab.IQ1SGrid[(uint16(q[3])|qh>>1&0x700)&2047])
-		delta := uint64(plus8)
-		if qh&0x8000 != 0 {
-			delta = minus8
-		}
-		w := iq1Weights(g, archsimd.BroadcastUint64x4(delta), archsimd.BroadcastUint8x32(0xf8))
-		return w.Abs().AsUint8x32(), w, scale(int32(2*(qh>>12&7) + 1))
-	case IQ1M:
-		sign := func(bit uint16) uint64 {
-			if bit != 0 {
-				return minus8
-			}
-			return plus8
-		}
-		q := blk[4*ib : 4*ib+4]
-		h0, h1 := uint16(blk[32+2*ib]), uint16(blk[33+2*ib])
-		g := u64x4(iqtab.IQ1SGrid[(uint16(q[0])|h0<<8&0x700)&2047],
-			iqtab.IQ1SGrid[(uint16(q[1])|h0<<4&0x700)&2047],
-			iqtab.IQ1SGrid[(uint16(q[2])|h1<<8&0x700)&2047],
-			iqtab.IQ1SGrid[(uint16(q[3])|h1<<4&0x700)&2047])
-		delta := u64x4(sign(h0&0x08), sign(h0&0x80), sign(h1&0x08), sign(h1&0x80))
-		w := iq1Weights(g, delta, archsimd.BroadcastUint8x32(0xf8))
-		s := int32(binary.LittleEndian.Uint16(blk[48+2*(ib/2):]) >> (6 * (ib % 2)))
-		return w.Abs().AsUint8x32(), w, lanes(2*(s&7)+1, 2*(s>>3&7)+1)
-	case IQ2XXS:
-		q := blk[2+8*ib : 10+8*ib]
-		aux := binary.LittleEndian.Uint32(q[4:])
-		mag := u64x4(iqtab.IQ2XXSGrid[q[0]], iqtab.IQ2XXSGrid[q[1]], iqtab.IQ2XXSGrid[q[2]], iqtab.IQ2XXSGrid[q[3]])
-		sg := u64x4(iqtab.Sign64[iqtab.KSignsIQ2XS[aux&127]], iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>7&127]],
-			iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>14&127]], iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>21&127]])
-		return mag.AsUint8x32(), sg.AsInt8x32(), scale(int32(2*(aux>>28) + 1))
-	case IQ2XS:
-		q := blk[2+8*ib : 10+8*ib]
-		v0 := binary.LittleEndian.Uint16(q)
-		v1 := binary.LittleEndian.Uint16(q[2:])
-		v2 := binary.LittleEndian.Uint16(q[4:])
-		v3 := binary.LittleEndian.Uint16(q[6:])
-		mag := u64x4(iqtab.IQ2XSGrid[v0&511], iqtab.IQ2XSGrid[v1&511], iqtab.IQ2XSGrid[v2&511], iqtab.IQ2XSGrid[v3&511])
-		sg := u64x4(iqtab.Sign64[iqtab.KSignsIQ2XS[v0>>9]], iqtab.Sign64[iqtab.KSignsIQ2XS[v1>>9]],
-			iqtab.Sign64[iqtab.KSignsIQ2XS[v2>>9]], iqtab.Sign64[iqtab.KSignsIQ2XS[v3>>9]])
-		sc := int32(blk[66+ib])
-		return mag.AsUint8x32(), sg.AsInt8x32(), lanes(2*(sc&15)+1, 2*(sc>>4)+1)
-	case IQ2S:
-		q := blk[2+4*ib : 6+4*ib]
-		sb := blk[34+4*ib : 38+4*ib]
-		qh := uint16(blk[66+ib])
-		mag := u64x4(iqtab.IQ2SGrid[(uint16(q[0])|qh<<8&0x300)&1023], iqtab.IQ2SGrid[(uint16(q[1])|qh<<6&0x300)&1023],
-			iqtab.IQ2SGrid[(uint16(q[2])|qh<<4&0x300)&1023], iqtab.IQ2SGrid[(uint16(q[3])|qh<<2&0x300)&1023])
-		sg := u64x4(iqtab.Sign64[sb[0]], iqtab.Sign64[sb[1]], iqtab.Sign64[sb[2]], iqtab.Sign64[sb[3]])
-		sc := int32(blk[74+ib])
-		return mag.AsUint8x32(), sg.AsInt8x32(), lanes(2*(sc&15)+1, 2*(sc>>4)+1)
-	case IQ3XXS:
-		g := func(a, b uint8) uint64 { return uint64(iqtab.IQ3XXSGrid[a]) | uint64(iqtab.IQ3XXSGrid[b])<<32 }
-		q := blk[2+8*ib : 10+8*ib]
-		aux := binary.LittleEndian.Uint32(blk[66+4*ib:])
-		mag := u64x4(g(q[0], q[1]), g(q[2], q[3]), g(q[4], q[5]), g(q[6], q[7]))
-		sg := u64x4(iqtab.Sign64[iqtab.KSignsIQ2XS[aux&127]], iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>7&127]],
-			iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>14&127]], iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>21&127]])
-		return mag.AsUint8x32(), sg.AsInt8x32(), scale(int32(2*(aux>>28) + 1))
-	case IQ3S:
-		g := func(a, b uint16) uint64 { return uint64(iqtab.IQ3SGrid[a&511]) | uint64(iqtab.IQ3SGrid[b&511])<<32 }
-		q := blk[2+8*ib : 10+8*ib]
-		sb := blk[74+4*ib : 78+4*ib]
-		qh := uint16(blk[66+ib])
-		mag := u64x4(g(uint16(q[0])|qh<<8&256, uint16(q[1])|qh<<7&256),
-			g(uint16(q[2])|qh<<6&256, uint16(q[3])|qh<<5&256),
-			g(uint16(q[4])|qh<<4&256, uint16(q[5])|qh<<3&256),
-			g(uint16(q[6])|qh<<2&256, uint16(q[7])|qh<<1&256))
-		sg := u64x4(iqtab.Sign64[sb[0]], iqtab.Sign64[sb[1]], iqtab.Sign64[sb[2]], iqtab.Sign64[sb[3]])
-		sc := int32(blk[106+ib/2] >> (4 * (ib % 2)) & 15)
-		return mag.AsUint8x32(), sg.AsInt8x32(), scale(1 + 2*sc)
-	default: // IQ4XS
-		m4 := archsimd.BroadcastUint8x16(15)
-		v := simd.LoadU8x16(blk[8+16*ib : 24+16*ib])
-		lo := v.And(m4)
-		hi := v.AsUint16x8().ShiftAllRight(4).AsUint8x16().And(m4)
-		idx := archsimd.Uint8x32{}.SetLo(lo).SetHi(hi).AsInt8x32()
-		w := simd.LoadI8x32(iq4Table[:]).PermuteOrZeroGrouped(idx)
-		sh := binary.LittleEndian.Uint16(blk[2:])
-		ls := int32(blk[4+ib/2]>>(4*(ib%2))&15) | int32(sh>>(2*ib)&3)<<4
-		return w.Abs().AsUint8x32(), w, scale(ls - 32)
-	}
-}
-
-// iqFactors is the scalar pass ahead of a kernel: each block's d times its
-// activation scale, times the constant the integer sub-scales leave out,
-// as float bits in dsc. It runs with the upper halves of the ymm
-// registers clear (see above).
-func iqFactors(t uint32, row []byte, bb int, bs []tensai.Float, dsc []uint32) {
-	// dsc holds the blocks' d first; each is read before it is replaced.
-	k := iqScales(t, row, bb, dsc[:len(bs)])
-	iqCombine(dsc, k, bs, dsc)
 }
 
 // iqScales fills ds with each block's d as float bits, decoded once
@@ -249,10 +131,37 @@ func iqScales(t uint32, row []byte, bb int, ds []uint32) float32 {
 	return 1
 }
 
-// iqCombine is one row's dsc from the blocks' d; dsc may be ds itself.
+// iqCombine is one row's factors from the blocks' d: d times the row's
+// activation scale times k, as float bits.
 func iqCombine(ds []uint32, k float32, bs []tensai.Float, dsc []uint32) {
 	for b := range bs {
 		dsc[b] = math.Float32bits(math.Float32frombits(ds[b]) * bs[b] * k)
+	}
+}
+
+func factor(bits uint32) archsimd.Float32x8 {
+	return archsimd.BroadcastUint32x8(bits).AsFloat32x8()
+}
+
+// iqDecodeBlk decodes one block of type t into d.
+func iqDecodeBlk(t uint32, blk []byte, d *iqBlk) {
+	switch t {
+	case IQ1S:
+		iqDecIQ1S(blk, d)
+	case IQ1M:
+		iqDecIQ1M(blk, d)
+	case IQ2XXS:
+		iqDecIQ2XXS(blk, d)
+	case IQ2XS:
+		iqDecIQ2XS(blk, d)
+	case IQ2S:
+		iqDecIQ2S(blk, d)
+	case IQ3XXS:
+		iqDecIQ3XXS(blk, d)
+	case IQ3S:
+		iqDecIQ3S(blk, d)
+	case IQ4XS:
+		iqDecIQ4XS(blk, d)
 	}
 }
 
@@ -262,29 +171,38 @@ func u64x4(a, b, c, d uint64) archsimd.Uint64x4 {
 		SetHi(archsimd.Uint64x2{}.SetElem(0, c).SetElem(1, d))
 }
 
-// lanes converts integer scales to floats, a in the four low lanes and b
-// in the four high ones.
-func lanes(a, b int32) archsimd.Float32x8 {
-	return archsimd.Int32x8{}.SetLo(archsimd.BroadcastInt32x4(a)).SetHi(archsimd.BroadcastInt32x4(b)).ConvertToFloat32()
+// scale16 is s in every int16 lane.
+func scale16(s int32) archsimd.Int16x16 { return archsimd.BroadcastInt16x16(int16(s)) }
+
+// lanes16 is a in the low eight int16 lanes - the four low int32 lanes
+// VPMADDWD leaves - and b in the high eight.
+func lanes16(a, b int32) archsimd.Int16x16 {
+	return archsimd.Int16x16{}.SetLo(archsimd.BroadcastInt16x8(int16(a))).SetHi(archsimd.BroadcastInt16x8(int16(b)))
 }
 
-func scale(s int32) archsimd.Float32x8 {
-	return archsimd.BroadcastInt32x8(s).ConvertToFloat32()
+// Sign bits, one per weight, widen in the vector unit instead of through
+// a table per byte: the four bytes of a sub-block's 32 bits go to every
+// dword, VPSHUFB gives each output byte the byte its weight's bit is in,
+// and a compare against that bit turns it into -1, which an OR with +1
+// leaves alone and makes +1 of everything else.
+var (
+	signShuf = [32]int8{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+		2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3}
+	signSel = [32]uint8{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+		1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
+)
+
+// signs32 is the VPSIGNB multipliers of 32 sign bits, bit j for weight j.
+func signs32(bits uint32, shuf archsimd.Int8x32, sel archsimd.Uint8x32, one archsimd.Int8x32) archsimd.Int8x32 {
+	v := archsimd.BroadcastUint32x8(bits).AsUint8x32().PermuteOrZeroGrouped(shuf).And(sel)
+	return v.Equal(sel).ToInt8x32().Or(one)
 }
 
-func factor(bits uint32) archsimd.Float32x8 {
-	return archsimd.BroadcastUint32x8(bits).AsFloat32x8()
-}
-
-// dotMag is the lane sums of unsigned magnitudes against activations
-// already carrying the weights' signs.
-func dotMag(mag archsimd.Uint8x32, x archsimd.Int8x32, ones archsimd.Int16x16) archsimd.Int32x8 {
-	return mag.DotProductPairsSaturated(x).DotProductPairs(ones)
-}
-
-// dotSigned is the lane sums of signed weights against activations.
-func dotSigned(w, x archsimd.Int8x32, ones archsimd.Int16x16) archsimd.Int32x8 {
-	return w.Abs().AsUint8x32().DotProductPairsSaturated(simd.MulSignI8x32(x, w)).DotProductPairs(ones)
+// ks4 is four 7-bit sign codes of the IQ2/IQ3_XXS formats as the 32 sign
+// bits they stand for.
+func ks4(a, b, c, d uint32) uint32 {
+	k := &iqtab.KSignsIQ2XS
+	return uint32(k[a&127]) | uint32(k[b&127])<<8 | uint32(k[c&127])<<16 | uint32(k[d&127])<<24
 }
 
 // iq1Weights turns four IQ1 codebook entries into 8g, then adds the
@@ -299,35 +217,31 @@ const (
 	minus8 = 0xffffffffffffffff
 )
 
-func iqColIQ1S(row []byte, xs []int8, dsc []uint32) archsimd.Float32x8 {
-	ones := archsimd.BroadcastInt16x16(1)
+// The formats whose decoded weights are signed integers w rather than a
+// magnitude and its signs give |w| and w, which VPSIGNB and VPMADDUBSW
+// turn back into w times the activations.
+
+func iqDecIQ1S(blk []byte, d *iqBlk) {
+	blk = blk[:50]
 	m := archsimd.BroadcastUint8x32(0xf8)
-	var acc archsimd.Float32x8
-	for b := range dsc {
-		blk := row[b*50 : b*50+50]
-		var part archsimd.Float32x8
-		for ib := 0; ib < 8; ib++ {
-			qh := binary.LittleEndian.Uint16(blk[34+2*ib:])
-			q := blk[2+4*ib : 6+4*ib]
-			g := u64x4(iqtab.IQ1SGrid[(uint16(q[0])|qh<<8&0x700)&2047],
-				iqtab.IQ1SGrid[(uint16(q[1])|qh<<5&0x700)&2047],
-				iqtab.IQ1SGrid[(uint16(q[2])|qh<<2&0x700)&2047],
-				iqtab.IQ1SGrid[(uint16(q[3])|qh>>1&0x700)&2047])
-			delta := uint64(plus8)
-			if qh&0x8000 != 0 {
-				delta = minus8
-			}
-			w := iq1Weights(g, archsimd.BroadcastUint64x4(delta), m)
-			x := simd.LoadI8x32(xs[256*b+32*ib:])
-			part = dotSigned(w, x, ones).ConvertToFloat32().MulAdd(scale(int32(2*(qh>>12&7)+1)), part)
+	for ib := 0; ib < 8; ib++ {
+		qh := binary.LittleEndian.Uint16(blk[34+2*ib:])
+		q := blk[2+4*ib : 6+4*ib]
+		g := u64x4(iqtab.IQ1SGrid[(uint16(q[0])|qh<<8&0x700)&2047],
+			iqtab.IQ1SGrid[(uint16(q[1])|qh<<5&0x700)&2047],
+			iqtab.IQ1SGrid[(uint16(q[2])|qh<<2&0x700)&2047],
+			iqtab.IQ1SGrid[(uint16(q[3])|qh>>1&0x700)&2047])
+		delta := uint64(plus8)
+		if qh&0x8000 != 0 {
+			delta = minus8
 		}
-		acc = part.MulAdd(factor(dsc[b]), acc)
+		w := iq1Weights(g, archsimd.BroadcastUint64x4(delta), m)
+		d.mag[ib], d.sgn[ib], d.sc[ib] = w.Abs().AsUint8x32(), w, scale16(int32(2*(qh>>12&7)+1))
 	}
-	return acc
 }
 
-func iqColIQ1M(row []byte, xs []int8, dsc []uint32) archsimd.Float32x8 {
-	ones := archsimd.BroadcastInt16x16(1)
+func iqDecIQ1M(blk []byte, d *iqBlk) {
+	blk = blk[:56]
 	m := archsimd.BroadcastUint8x32(0xf8)
 	sign := func(bit uint16) uint64 {
 		if bit != 0 {
@@ -335,138 +249,107 @@ func iqColIQ1M(row []byte, xs []int8, dsc []uint32) archsimd.Float32x8 {
 		}
 		return plus8
 	}
-	var acc archsimd.Float32x8
-	for b := range dsc {
-		blk := row[b*56 : b*56+56]
-		var part archsimd.Float32x8
-		for ib := 0; ib < 8; ib++ {
-			q := blk[4*ib : 4*ib+4]
-			h0, h1 := uint16(blk[32+2*ib]), uint16(blk[33+2*ib])
-			g := u64x4(iqtab.IQ1SGrid[(uint16(q[0])|h0<<8&0x700)&2047],
-				iqtab.IQ1SGrid[(uint16(q[1])|h0<<4&0x700)&2047],
-				iqtab.IQ1SGrid[(uint16(q[2])|h1<<8&0x700)&2047],
-				iqtab.IQ1SGrid[(uint16(q[3])|h1<<4&0x700)&2047])
-			delta := u64x4(sign(h0&0x08), sign(h0&0x80), sign(h1&0x08), sign(h1&0x80))
-			w := iq1Weights(g, delta, m)
-			x := simd.LoadI8x32(xs[256*b+32*ib:])
-			s := int32(binary.LittleEndian.Uint16(blk[48+2*(ib/2):]) >> (6 * (ib % 2)))
-			part = dotSigned(w, x, ones).ConvertToFloat32().MulAdd(lanes(2*(s&7)+1, 2*(s>>3&7)+1), part)
-		}
-		acc = part.MulAdd(factor(dsc[b]), acc)
+	for ib := 0; ib < 8; ib++ {
+		q := blk[4*ib : 4*ib+4]
+		h0, h1 := uint16(blk[32+2*ib]), uint16(blk[33+2*ib])
+		g := u64x4(iqtab.IQ1SGrid[(uint16(q[0])|h0<<8&0x700)&2047],
+			iqtab.IQ1SGrid[(uint16(q[1])|h0<<4&0x700)&2047],
+			iqtab.IQ1SGrid[(uint16(q[2])|h1<<8&0x700)&2047],
+			iqtab.IQ1SGrid[(uint16(q[3])|h1<<4&0x700)&2047])
+		delta := u64x4(sign(h0&0x08), sign(h0&0x80), sign(h1&0x08), sign(h1&0x80))
+		w := iq1Weights(g, delta, m)
+		s := int32(binary.LittleEndian.Uint16(blk[48+2*(ib/2):]) >> (6 * (ib % 2)))
+		d.mag[ib], d.sgn[ib], d.sc[ib] = w.Abs().AsUint8x32(), w, lanes16(2*(s&7)+1, 2*(s>>3&7)+1)
 	}
-	return acc
 }
 
-func iqColIQ2XXS(row []byte, xs []int8, dsc []uint32) archsimd.Float32x8 {
-	ones := archsimd.BroadcastInt16x16(1)
-	var acc archsimd.Float32x8
-	for b := range dsc {
-		blk := row[b*66 : b*66+66]
-		var part archsimd.Float32x8
-		for ib := 0; ib < 8; ib++ {
-			q := blk[2+8*ib : 10+8*ib]
-			aux := binary.LittleEndian.Uint32(q[4:])
-			mag := u64x4(iqtab.IQ2XXSGrid[q[0]], iqtab.IQ2XXSGrid[q[1]], iqtab.IQ2XXSGrid[q[2]], iqtab.IQ2XXSGrid[q[3]])
-			sg := u64x4(iqtab.Sign64[iqtab.KSignsIQ2XS[aux&127]], iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>7&127]],
-				iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>14&127]], iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>21&127]])
-			x := simd.MulSignI8x32(simd.LoadI8x32(xs[256*b+32*ib:]), sg.AsInt8x32())
-			part = dotMag(mag.AsUint8x32(), x, ones).ConvertToFloat32().MulAdd(scale(int32(2*(aux>>28)+1)), part)
-		}
-		acc = part.MulAdd(factor(dsc[b]), acc)
+func iqDecIQ2XXS(blk []byte, d *iqBlk) {
+	blk = blk[:66]
+	shuf, sel, one := simd.LoadI8x32(signShuf[:]), simd.LoadU8x32(signSel[:]), archsimd.BroadcastInt8x32(1)
+	g := &iqtab.IQ2XXSGrid
+	for ib := 0; ib < 8; ib++ {
+		q := blk[2+8*ib : 10+8*ib]
+		aux := binary.LittleEndian.Uint32(q[4:])
+		d.mag[ib] = u64x4(g[q[0]], g[q[1]], g[q[2]], g[q[3]]).AsUint8x32()
+		d.sgn[ib] = signs32(ks4(aux, aux>>7, aux>>14, aux>>21), shuf, sel, one)
+		d.sc[ib] = scale16(int32(2*(aux>>28) + 1))
 	}
-	return acc
 }
 
-func iqColIQ2XS(row []byte, xs []int8, dsc []uint32) archsimd.Float32x8 {
-	ones := archsimd.BroadcastInt16x16(1)
-	var acc archsimd.Float32x8
-	for b := range dsc {
-		blk := row[b*74 : b*74+74]
-		var part archsimd.Float32x8
-		for ib := 0; ib < 8; ib++ {
-			q := blk[2+8*ib : 10+8*ib]
-			v0 := binary.LittleEndian.Uint16(q)
-			v1 := binary.LittleEndian.Uint16(q[2:])
-			v2 := binary.LittleEndian.Uint16(q[4:])
-			v3 := binary.LittleEndian.Uint16(q[6:])
-			mag := u64x4(iqtab.IQ2XSGrid[v0&511], iqtab.IQ2XSGrid[v1&511], iqtab.IQ2XSGrid[v2&511], iqtab.IQ2XSGrid[v3&511])
-			sg := u64x4(iqtab.Sign64[iqtab.KSignsIQ2XS[v0>>9]], iqtab.Sign64[iqtab.KSignsIQ2XS[v1>>9]],
-				iqtab.Sign64[iqtab.KSignsIQ2XS[v2>>9]], iqtab.Sign64[iqtab.KSignsIQ2XS[v3>>9]])
-			x := simd.MulSignI8x32(simd.LoadI8x32(xs[256*b+32*ib:]), sg.AsInt8x32())
-			sc := int32(blk[66+ib])
-			part = dotMag(mag.AsUint8x32(), x, ones).ConvertToFloat32().MulAdd(lanes(2*(sc&15)+1, 2*(sc>>4)+1), part)
-		}
-		acc = part.MulAdd(factor(dsc[b]), acc)
+func iqDecIQ2XS(blk []byte, d *iqBlk) {
+	blk = blk[:74]
+	shuf, sel, one := simd.LoadI8x32(signShuf[:]), simd.LoadU8x32(signSel[:]), archsimd.BroadcastInt8x32(1)
+	g := &iqtab.IQ2XSGrid
+	for ib := 0; ib < 8; ib++ {
+		q := blk[2+8*ib : 10+8*ib]
+		v0 := uint32(binary.LittleEndian.Uint16(q))
+		v1 := uint32(binary.LittleEndian.Uint16(q[2:]))
+		v2 := uint32(binary.LittleEndian.Uint16(q[4:]))
+		v3 := uint32(binary.LittleEndian.Uint16(q[6:]))
+		d.mag[ib] = u64x4(g[v0&511], g[v1&511], g[v2&511], g[v3&511]).AsUint8x32()
+		d.sgn[ib] = signs32(ks4(v0>>9, v1>>9, v2>>9, v3>>9), shuf, sel, one)
+		sc := int32(blk[66+ib])
+		d.sc[ib] = lanes16(2*(sc&15)+1, 2*(sc>>4)+1)
 	}
-	return acc
 }
 
-func iqColIQ2S(row []byte, xs []int8, dsc []uint32) archsimd.Float32x8 {
-	ones := archsimd.BroadcastInt16x16(1)
-	var acc archsimd.Float32x8
-	for b := range dsc {
-		blk := row[b*82 : b*82+82]
-		var part archsimd.Float32x8
-		for ib := 0; ib < 8; ib++ {
-			q := blk[2+4*ib : 6+4*ib]
-			sb := blk[34+4*ib : 38+4*ib]
-			qh := uint16(blk[66+ib])
-			mag := u64x4(iqtab.IQ2SGrid[(uint16(q[0])|qh<<8&0x300)&1023], iqtab.IQ2SGrid[(uint16(q[1])|qh<<6&0x300)&1023],
-				iqtab.IQ2SGrid[(uint16(q[2])|qh<<4&0x300)&1023], iqtab.IQ2SGrid[(uint16(q[3])|qh<<2&0x300)&1023])
-			sg := u64x4(iqtab.Sign64[sb[0]], iqtab.Sign64[sb[1]], iqtab.Sign64[sb[2]], iqtab.Sign64[sb[3]])
-			x := simd.MulSignI8x32(simd.LoadI8x32(xs[256*b+32*ib:]), sg.AsInt8x32())
-			sc := int32(blk[74+ib])
-			part = dotMag(mag.AsUint8x32(), x, ones).ConvertToFloat32().MulAdd(lanes(2*(sc&15)+1, 2*(sc>>4)+1), part)
-		}
-		acc = part.MulAdd(factor(dsc[b]), acc)
+func iqDecIQ2S(blk []byte, d *iqBlk) {
+	blk = blk[:82]
+	shuf, sel, one := simd.LoadI8x32(signShuf[:]), simd.LoadU8x32(signSel[:]), archsimd.BroadcastInt8x32(1)
+	g := &iqtab.IQ2SGrid
+	for ib := 0; ib < 8; ib++ {
+		q := blk[2+4*ib : 6+4*ib]
+		qh := uint32(blk[66+ib])
+		d.mag[ib] = u64x4(g[(uint32(q[0])|qh<<8&0x300)&1023], g[(uint32(q[1])|qh<<6&0x300)&1023],
+			g[(uint32(q[2])|qh<<4&0x300)&1023], g[(uint32(q[3])|qh<<2&0x300)&1023]).AsUint8x32()
+		d.sgn[ib] = signs32(binary.LittleEndian.Uint32(blk[34+4*ib:]), shuf, sel, one)
+		sc := int32(blk[74+ib])
+		d.sc[ib] = lanes16(2*(sc&15)+1, 2*(sc>>4)+1)
 	}
-	return acc
 }
 
-func iqColIQ3XXS(row []byte, xs []int8, dsc []uint32) archsimd.Float32x8 {
-	ones := archsimd.BroadcastInt16x16(1)
-	g := func(a, b uint8) uint64 { return uint64(iqtab.IQ3XXSGrid[a]) | uint64(iqtab.IQ3XXSGrid[b])<<32 }
-	var acc archsimd.Float32x8
-	for b := range dsc {
-		blk := row[b*98 : b*98+98]
-		var part archsimd.Float32x8
-		for ib := 0; ib < 8; ib++ {
-			q := blk[2+8*ib : 10+8*ib]
-			aux := binary.LittleEndian.Uint32(blk[66+4*ib:])
-			mag := u64x4(g(q[0], q[1]), g(q[2], q[3]), g(q[4], q[5]), g(q[6], q[7]))
-			sg := u64x4(iqtab.Sign64[iqtab.KSignsIQ2XS[aux&127]], iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>7&127]],
-				iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>14&127]], iqtab.Sign64[iqtab.KSignsIQ2XS[aux>>21&127]])
-			x := simd.MulSignI8x32(simd.LoadI8x32(xs[256*b+32*ib:]), sg.AsInt8x32())
-			part = dotMag(mag.AsUint8x32(), x, ones).ConvertToFloat32().MulAdd(scale(int32(2*(aux>>28)+1)), part)
-		}
-		acc = part.MulAdd(factor(dsc[b]), acc)
+func iqDecIQ3XXS(blk []byte, d *iqBlk) {
+	blk = blk[:98]
+	shuf, sel, one := simd.LoadI8x32(signShuf[:]), simd.LoadU8x32(signSel[:]), archsimd.BroadcastInt8x32(1)
+	g := &iqtab.IQ3XXSGrid
+	for ib := 0; ib < 8; ib++ {
+		q := blk[2+8*ib : 10+8*ib]
+		aux := binary.LittleEndian.Uint32(blk[66+4*ib:])
+		d.mag[ib] = u64x4(uint64(g[q[0]])|uint64(g[q[1]])<<32, uint64(g[q[2]])|uint64(g[q[3]])<<32,
+			uint64(g[q[4]])|uint64(g[q[5]])<<32, uint64(g[q[6]])|uint64(g[q[7]])<<32).AsUint8x32()
+		d.sgn[ib] = signs32(ks4(aux, aux>>7, aux>>14, aux>>21), shuf, sel, one)
+		d.sc[ib] = scale16(int32(2*(aux>>28) + 1))
 	}
-	return acc
 }
 
-func iqColIQ3S(row []byte, xs []int8, dsc []uint32) archsimd.Float32x8 {
-	ones := archsimd.BroadcastInt16x16(1)
-	g := func(a, b uint16) uint64 { return uint64(iqtab.IQ3SGrid[a&511]) | uint64(iqtab.IQ3SGrid[b&511])<<32 }
-	var acc archsimd.Float32x8
-	for b := range dsc {
-		blk := row[b*110 : b*110+110]
-		var part archsimd.Float32x8
-		for ib := 0; ib < 8; ib++ {
-			q := blk[2+8*ib : 10+8*ib]
-			sb := blk[74+4*ib : 78+4*ib]
-			qh := uint16(blk[66+ib])
-			mag := u64x4(g(uint16(q[0])|qh<<8&256, uint16(q[1])|qh<<7&256),
-				g(uint16(q[2])|qh<<6&256, uint16(q[3])|qh<<5&256),
-				g(uint16(q[4])|qh<<4&256, uint16(q[5])|qh<<3&256),
-				g(uint16(q[6])|qh<<2&256, uint16(q[7])|qh<<1&256))
-			sg := u64x4(iqtab.Sign64[sb[0]], iqtab.Sign64[sb[1]], iqtab.Sign64[sb[2]], iqtab.Sign64[sb[3]])
-			x := simd.MulSignI8x32(simd.LoadI8x32(xs[256*b+32*ib:]), sg.AsInt8x32())
-			sc := int32(blk[106+ib/2] >> (4 * (ib % 2)) & 15)
-			part = dotMag(mag.AsUint8x32(), x, ones).ConvertToFloat32().MulAdd(scale(1+2*sc), part)
-		}
-		acc = part.MulAdd(factor(dsc[b]), acc)
+// IQ3_S's 9-bit codebook indices keep their top bits apart, eight to a
+// byte; the vector unit merges them sixteen at a time - each top bit,
+// masked out of a broadcast of its byte, times the power of two that
+// moves it to bit 8 - before the lookups read them back.
+var (
+	idxBit = [16]uint16{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
+	idxMul = [16]uint16{256, 128, 64, 32, 16, 8, 4, 2, 256, 128, 64, 32, 16, 8, 4, 2}
+)
+
+func iqDecIQ3S(blk []byte, d *iqBlk) {
+	blk = blk[:110]
+	var idx [64]uint16
+	bit, mul := simd.LoadU16x16(idxBit[:]), simd.LoadU16x16(idxMul[:])
+	for h := 0; h < 4; h++ {
+		lo := simd.LoadU8x16(blk[2+16*h:]).ExtendToUint16()
+		hi := archsimd.Uint16x16{}.SetLo(archsimd.BroadcastUint16x8(uint16(blk[66+2*h]))).
+			SetHi(archsimd.BroadcastUint16x8(uint16(blk[67+2*h])))
+		simd.StoreU16x16(lo.Or(hi.And(bit).Mul(mul)), idx[16*h:])
 	}
-	return acc
+	shuf, sel, one := simd.LoadI8x32(signShuf[:]), simd.LoadU8x32(signSel[:]), archsimd.BroadcastInt8x32(1)
+	g := &iqtab.IQ3SGrid
+	for ib := 0; ib < 8; ib++ {
+		i := idx[8*ib : 8*ib+8]
+		d.mag[ib] = u64x4(uint64(g[i[0]&511])|uint64(g[i[1]&511])<<32, uint64(g[i[2]&511])|uint64(g[i[3]&511])<<32,
+			uint64(g[i[4]&511])|uint64(g[i[5]&511])<<32, uint64(g[i[6]&511])|uint64(g[i[7]&511])<<32).AsUint8x32()
+		d.sgn[ib] = signs32(binary.LittleEndian.Uint32(blk[74+4*ib:]), shuf, sel, one)
+		d.sc[ib] = scale16(1 + 2*int32(blk[106+ib/2]>>(4*(ib%2))&15))
+	}
 }
 
 // iq4Table is the IQ4_NL codebook in both 128-bit lanes, for VPSHUFB.
@@ -476,26 +359,18 @@ var iq4Table = func() (t [32]int8) {
 	return t
 }()
 
-func iqColIQ4XS(row []byte, xs []int8, dsc []uint32) archsimd.Float32x8 {
-	ones := archsimd.BroadcastInt16x16(1)
+func iqDecIQ4XS(blk []byte, d *iqBlk) {
+	blk = blk[:136]
 	lut := simd.LoadI8x32(iq4Table[:])
 	m4 := archsimd.BroadcastUint8x16(15)
-	var acc archsimd.Float32x8
-	for b := range dsc {
-		blk := row[b*136 : b*136+136]
-		sh := binary.LittleEndian.Uint16(blk[2:])
-		var part archsimd.Float32x8
-		for ib := 0; ib < 8; ib++ {
-			v := simd.LoadU8x16(blk[8+16*ib : 24+16*ib])
-			lo := v.And(m4)
-			hi := v.AsUint16x8().ShiftAllRight(4).AsUint8x16().And(m4)
-			idx := archsimd.Uint8x32{}.SetLo(lo).SetHi(hi).AsInt8x32()
-			w := lut.PermuteOrZeroGrouped(idx)
-			x := simd.LoadI8x32(xs[256*b+32*ib:])
-			ls := int32(blk[4+ib/2]>>(4*(ib%2))&15) | int32(sh>>(2*ib)&3)<<4
-			part = dotSigned(w, x, ones).ConvertToFloat32().MulAdd(scale(ls-32), part)
-		}
-		acc = part.MulAdd(factor(dsc[b]), acc)
+	sh := binary.LittleEndian.Uint16(blk[2:])
+	for ib := 0; ib < 8; ib++ {
+		v := simd.LoadU8x16(blk[8+16*ib : 24+16*ib])
+		lo := v.And(m4)
+		hi := v.AsUint16x8().ShiftAllRight(4).AsUint8x16().And(m4)
+		idx := archsimd.Uint8x32{}.SetLo(lo).SetHi(hi).AsInt8x32()
+		w := lut.PermuteOrZeroGrouped(idx)
+		ls := int32(blk[4+ib/2]>>(4*(ib%2))&15) | int32(sh>>(2*ib)&3)<<4
+		d.mag[ib], d.sgn[ib], d.sc[ib] = w.Abs().AsUint8x32(), w, scale16(ls-32)
 	}
-	return acc
 }
