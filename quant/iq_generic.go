@@ -10,9 +10,11 @@ func iqCol(t uint32, row []byte, bb int, xs []int8, bs []tensai.Float, dsc []uin
 	return iqColGeneric(t, row, bb, xs, bs)
 }
 
-// iqCol4 is iqCol for four activation rows.
-func iqCol4(t uint32, row []byte, bb int, xs *[4][]int8, bs *[4][]tensai.Float, dsc *[4][]uint32, out *[4]tensai.Float) {
-	for r := range 4 {
-		out[r] = iqColGeneric(t, row, bb, xs[r], bs[r])
+// iqColRows is iqCol for n activation rows of k int8s each; row r's result
+// goes to out[r*stride].
+func iqColRows(t uint32, row []byte, bb int, xs []int8, k int, bs []tensai.Float, n int, dsc []uint32, out []tensai.Float, stride int) {
+	nb := k / 256
+	for r := 0; r < n; r++ {
+		out[r*stride] = iqColGeneric(t, row, bb, xs[r*k:(r+1)*k], bs[r*nb:(r+1)*nb])
 	}
 }

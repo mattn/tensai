@@ -76,3 +76,6 @@ func MulSignI8x32(x, y archsimd.Int8x32) archsimd.Int8x32 { return x.MulSign(y) 
 func LoadF32x4(s []float32) archsimd.Float32x4     { return archsimd.LoadFloat32x4(s) }
 func StoreF32x4(v archsimd.Float32x4, s []float32) { v.Store(s) }
 func StoreF64x4(v archsimd.Float64x4, s []float64) { v.Store(s) }
+
+func LoadU16x16(s []uint16) archsimd.Uint16x16     { return archsimd.LoadUint16x16(s) }
+func StoreU16x16(v archsimd.Uint16x16, s []uint16) { v.Store(s) }
